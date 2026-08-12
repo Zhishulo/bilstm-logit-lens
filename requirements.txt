@@ -1,0 +1,16 @@
+# Web 服务
+flask>=2.0.0
+flask-cors>=3.0.0
+
+# 深度学习
+torch>=1.9.0
+
+# 数据处理与科学计算
+numpy>=1.19.0
+scikit-learn>=0.24.0
+
+# 可视化
+matplotlib>=3.3.0
+
+# 进度条
+tqdm>=4.60.0

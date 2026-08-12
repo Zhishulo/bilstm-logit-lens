@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BiLSTM Logit Lens - 可解释性可视化系统</title>
+    <!-- ECharts 本地托管，避免CDN网络问题 -->
+    <script src="{{ url_for('static', filename='echarts.min.js') }}"></script>
+    <style>
+        *{margin:0;padding:0;box-sizing:border-box}
+        body{font-family:'Segoe UI','Microsoft YaHei',sans-serif;background:#f0f2f5;color:#333}
+        .header{background:linear-gradient(135deg,#1a1a2e,#16213e);color:#fff;padding:16px 24px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+        .header h1{font-size:22px;font-weight:600}
+        .header p{font-size:13px;opacity:.75;margin-top:4px}
+        .main-container{display:flex;height:calc(100vh - 80px);gap:16px;padding:16px}
+        .panel{background:#fff;border-radius:10px;box-shadow:0 2px 12px rgba(0,0,0,.08);overflow:hidden}
+        .panel-header{background:#fafafa;padding:12px 16px;border-bottom:1px solid #eee;font-weight:600;font-size:14px;color:#555}
+        .panel-body{padding:16px;overflow-y:auto}
+        /* 左侧面板 */
+        .left-panel{width:340px;flex-shrink:0;display:flex;flex-direction:column}
+        .left-panel .panel-body{flex:1;overflow-y:auto}
+        /* 中间面板 */
+        .center-panel{flex:1;display:flex;flex-direction:column;min-width:0}
+        .center-panel .panel-body{flex:1;overflow-y:auto;display:flex;flex-direction:column}
+        #chart-container{flex:1;min-height:300px}
+        .token-bar{margin-top:12px;display:flex;flex-wrap:wrap;gap:4px;max-height:120px;overflow-y:auto;padding:4px}
+        .token-badge{display:inline-block;padding:2px 8px;background:#e8f4fd;border-radius:12px;font-size:11px;cursor:pointer;transition:all .2s}
+        .token-badge:hover{background:#b3d9ff}
+        .token-badge.active{background:#1890ff;color:#fff}
+        /* 右侧面板 */
+        .right-panel{width:320px;flex-shrink:0;display:flex;flex-direction:column}
+        .right-panel .panel-body{flex:1;overflow-y:auto}
+        /* 表单控件 */
+        textarea{width:100%;min-height:120px;padding:10px;border:1px solid #d9d9d9;border-radius:6px;resize:vertical;font-size:13px;line-height:1.5;font-family:inherit}
+        textarea:focus{outline:none;border-color:#1890ff;box-shadow:0 0 0 2px rgba(24,144,255,.2)}
+        .btn{display:inline-block;padding:8px 18px;border:none;border-radius:6px;font-size:13px;cursor:pointer;transition:all .2s;font-weight:500}
+        .btn-primary{background:#1890ff;color:#fff;width:100%}
+        .btn-primary:hover{background:#40a9ff}
+        .btn-primary:disabled{background:#91caff;cursor:not-allowed}
+        .btn-preset{background:#f5f5f5;color:#555;border:1px solid #d9d9d9;margin:2px;font-size:12px;padding:6px 12px}
+        .btn-preset:hover{background:#e6f7ff;border-color:#91caff;color:#1890ff}
+        .btn-sm{padding:4px 12px;font-size:12px}
+        .btn-danger{background:#ff4d4f;color:#fff}
+        .btn-danger:hover{background:#ff7875}
+        /* 干预面板 */
+        .intervention-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+        .intervention-row label{font-size:12px;white-space:nowrap;min-width:50px;color:#666}
+        .intervention-row input{flex:1;min-width:80px;padding:5px 8px;border:1px solid #d9d9d9;border-radius:4px;font-size:12px}
+        .intervention-row select{padding:5px 8px;border:1px solid #d9d9d9;border-radius:4px;font-size:12px}
+        /* 结果展示 */
+        .result-section{margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid #f0f0f0}
+        .result-section:last-child{border-bottom:none}
+        .result-label{font-size:12px;color:#999;margin-bottom:4px}
+        .result-value{font-size:18px;font-weight:700}
+        .result-value.positive{color:#52c41a}
+        .result-value.negative{color:#ff4d4f}
+        .stat-item{display:flex;justify-content:space-between;padding:6px 0;font-size:12px;border-bottom:1px dashed #f5f5f5}
+        .stat-label{color:#999}
+        .stat-value{font-weight:600;color:#333}
+        /* 加载与错误 */
+        .loading{display:flex;align-items:center;justify-content:center;padding:40px;color:#999;font-size:13px}
+        .loading::before{content:'';display:inline-block;width:20px;height:20px;border:2px solid #ddd;border-top-color:#1890ff;border-radius:50%;animation:spin .8s linear infinite;margin-right:10px}
+        @keyframes spin{to{transform:rotate(360deg)}}
+        .error-msg{padding:12px;background:#fff2f0;border:1px solid #ffccc7;border-radius:6px;color:#ff4d4f;font-size:13px;margin:8px 0}
+        .success-msg{padding:12px;background:#f6ffed;border:1px solid #b7eb8f;border-radius:6px;color:#52c41a;font-size:13px;margin:8px 0}
+        .info-row{font-size:12px;color:#888;margin:4px 0}
+        /* 滚动条 */
+        ::-webkit-scrollbar{width:6px}
+        ::-webkit-scrollbar-thumb{background:#ccc;border-radius:3px}
+        ::-webkit-scrollbar-thumb:hover{background:#aaa}
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>BiLSTM Logit Lens - 可解释性可视化系统</h1>
+        <p>可视化分析模型逐词推理过程 | 决策定型点检测 | 因果干预实验</p>
+    </div>
+
+    <div class="main-container">
+        <!-- ========== 左侧：输入控制区 ========== -->
+        <div class="left-panel panel">
+            <div class="panel-header">输入控制区</div>
+            <div class="panel-body">
+                <!-- 文本输入 -->
+                <div style="margin-bottom:12px">
+                    <label style="font-size:12px;color:#666;margin-bottom:4px;display:block">输入影评文本：</label>
+                    <textarea id="input-text" placeholder="请输入英文影评文本..."></textarea>
+                </div>
+
+                <!-- 操作按钮 -->
+                <div style="margin-bottom:16px">
+                    <button class="btn btn-primary" id="btn-analyze" onclick="runAnalysis()">开始分析</button>
+                </div>
+
+                <!-- 预设例句 -->
+                <div style="margin-bottom:16px">
+                    <div style="font-size:12px;color:#666;margin-bottom:6px">预设例句：</div>
+                    <div id="preset-buttons" style="display:flex;flex-wrap:wrap;gap:4px">
+                        <span style="font-size:12px;color:#999">加载中...</span>
+                    </div>
+                </div>
+
+                <!-- 干预控制面板 -->
+                <div style="border-top:1px solid #eee;padding-top:12px">
+                    <div style="font-weight:600;font-size:13px;margin-bottom:10px">因果干预控制</div>
+                    <div class="intervention-row">
+                        <label>干预类型</label>
+                        <select id="intervention-type" style="width:100%">
+                            <option value="ablation">维度消融 (Ablation)</option>
+                            <option value="enhance">定向增强 (Enhance)</option>
+                        </select>
+                    </div>
+                    <div class="intervention-row">
+                        <label>目标维度</label>
+                        <input type="text" id="intervention-dims" value="0,1,2" placeholder="如: 0,1,2">
+                    </div>
+                    <div class="intervention-row">
+                        <label>时间步</label>
+                        <input type="text" id="intervention-steps" placeholder="留空=全部时间步">
+                    </div>
+                    <div class="intervention-row">
+                        <label>增强强度</label>
+                        <input type="text" id="intervention-strength" value="1.5" placeholder=">1放大, <1缩小">
+                    </div>
+                    <button class="btn btn-primary" id="btn-intervene" onclick="runIntervention()" style="margin-top:8px">执行干预</button>
+                </div>
+
+                <!-- 状态提示 -->
+                <div id="status-area"></div>
+            </div>
+        </div>
+
+        <!-- ========== 中间：核心可视化区 ========== -->
+        <div class="center-panel panel">
+            <div class="panel-header">逐词置信度时序分析</div>
+            <div class="panel-body">
+                <div id="chart-container">
+                    <div class="loading" id="chart-loading" style="display:none">分析中，请稍候...</div>
+                    <div id="chart-empty" style="display:flex;align-items:center;justify-content:center;height:100%;color:#bbb;font-size:14px">
+                        请输入文本并点击"开始分析"
+                    </div>
+                </div>
+                <div id="token-bar" class="token-bar" style="display:none"></div>
+            </div>
+        </div>
+
+        <!-- ========== 右侧：结果数据区 ========== -->
+        <div class="right-panel panel">
+            <div class="panel-header">分析结果</div>
+            <div class="panel-body" id="result-panel">
+                <div style="color:#bbb;font-size:13px;text-align:center;padding:40px 0">
+                    等待分析结果...
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ==================== 全局状态 ====================
+        let myChart = null;
+        let currentAnalysisData = null;
+
+        // ==================== 初始化 ====================
+        document.addEventListener('DOMContentLoaded', function() {
+            initChart();
+            loadPresets();
+        });
+
+        // 窗口大小改变时重绘图表
+        window.addEventListener('resize', function() {
+            if (myChart) myChart.resize();
+        });
+
+        /** 初始化ECharts图表 */
+        function initChart() {
+            const container = document.getElementById('chart-container');
+            myChart = echarts.init(container);
+        }
+
+        /** 加载预设例句 */
+        async function loadPresets() {
+            try {
+                const resp = await fetch('/api/presets');
+                const json = await resp.json();
+                if (json.success) {
+                    renderPresets(json.data);
+                }
+            } catch (e) {
+                console.error('加载预设例句失败:', e);
+                document.getElementById('preset-buttons').innerHTML = '<span style="font-size:12px;color:#ff4d4f">加载失败</span>';
+            }
+        }
+
+        /** 渲染预设例句按钮 */
+        function renderPresets(presets) {
+            const container = document.getElementById('preset-buttons');
+            container.innerHTML = '';
+            presets.forEach(p => {
+                const btn = document.createElement('button');
+                btn.className = 'btn btn-preset';
+                btn.textContent = p.label;
+                btn.title = p.text;
+                btn.onclick = function() {
+                    document.getElementById('input-text').value = p.text;
+                    runAnalysis();
+                };
+                container.appendChild(btn);
+            });
+        }
+
+        // ==================== 核心分析 ====================
+
+        /** 运行Logit Lens分析 */
+        async function runAnalysis() {
+            const text = document.getElementById('input-text').value.trim();
+            if (!text) {
+                showStatus('请输入文本', 'error');
+                return;
+            }
+
+            const btn = document.getElementById('btn-analyze');
+            btn.disabled = true;
+            btn.textContent = '分析中...';
+            showChartLoading(true);
+
+            try {
+                const resp = await fetch('/api/analyze', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({text: text})
+                });
+                const json = await resp.json();
+
+                if (json.success) {
+                    currentAnalysisData = json;
+                    updateChart(json.line_chart);
+                    updateTokenBar(json.data.tokens, json.line_chart);
+                    updateResultPanel(json.data);
+                    hideStatus();
+                } else {
+                    showStatus(json.error || '分析失败', 'error');
+                }
+            } catch (e) {
+                showStatus('网络请求失败: ' + e.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '开始分析';
+                showChartLoading(false);
+            }
+        }
+
+        /** 更新折线图 */
+        function updateChart(lineChartData) {
+            document.getElementById('chart-empty').style.display = 'none';
+            document.getElementById('token-bar').style.display = 'flex';
+
+            const points = lineChartData.data_points;
+            const steps = points.map(p => p.step);
+            const probs = points.map(p => p.positive_prob);
+            const tokens = points.map(p => p.token);
+
+            const option = {
+                tooltip: {
+                    trigger: 'axis',
+                    formatter: function(params) {
+                        const idx = params[0].dataIndex;
+                        const token = tokens[idx];
+                        const prob = probs[idx];
+                        return `位置 ${idx + 1}: "<b>${token}</b>"<br/>正面概率: <b>${(prob * 100).toFixed(1)}%</b>`;
+                    }
+                },
+                grid: {left: 60, right: 30, top: 40, bottom: 50},
+                xAxis: {
+                    type: 'category',
+                    data: steps,
+                    name: '时间步 (Token Position)',
+                    nameLocation: 'center',
+                    nameGap: 30,
+                    axisLabel: {fontSize: 10}
+                },
+                yAxis: {
+                    type: 'value',
+                    name: '正面概率',
+                    min: 0,
+                    max: 1,
+                    axisLabel: {
+                        formatter: function(v) { return (v * 100).toFixed(0) + '%'; }
+                    }
+                },
+                series: [
+                    {
+                        name: '正面概率',
+                        type: 'line',
+                        data: probs,
+                        smooth: false,
+                        symbol: 'circle',
+                        symbolSize: 5,
+                        lineStyle: {color: '#1890ff', width: 2},
+                        itemStyle: {color: '#1890ff'},
+                        areaStyle: {
+                            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                                {offset: 0, color: 'rgba(24,144,255,0.25)'},
+                                {offset: 1, color: 'rgba(24,144,255,0.02)'}
+                            ])
+                        },
+                        markLine: {
+                            silent: true,
+                            data: [
+                                {yAxis: 0.5, lineStyle: {color: '#bbb', type: 'dashed'}, label: {formatter: '边界 50%'}}
+                            ]
+                        }
+                    }
+                ]
+            };
+
+            // 标注决策定型点
+            if (lineChartData.decision_step >= 0) {
+                const ds = lineChartData.decision_step;
+                option.series[0].markPoint = {
+                    data: [{
+                        coord: [ds + 1, probs[ds]],
+                        value: '决策点',
+                        symbol: 'pin',
+                        symbolSize: 40,
+                        itemStyle: {color: '#ff4d4f'},
+                        label: {formatter: `决策定型\n步骤${ds + 1}`}
+                    }]
+                };
+                option.series[0].markLine.data.push({
+                    xAxis: ds + 1,
+                    lineStyle: {color: '#ff4d4f', type: 'dashed', width: 1.5},
+                    label: {formatter: `步骤${ds + 1}`, color: '#ff4d4f'}
+                });
+            }
+
+            myChart.setOption(option, true);
+        }
+
+        /** 更新token条形指示器 */
+        function updateTokenBar(tokens, lineChartData) {
+            const container = document.getElementById('token-bar');
+            container.innerHTML = '';
+
+            const maxDisplay = 30;
+            const displayTokens = tokens.slice(0, maxDisplay);
+            const points = lineChartData.data_points;
+
+            displayTokens.forEach(function(token, i) {
+                const badge = document.createElement('span');
+                badge.className = 'token-badge';
+                badge.textContent = (i + 1) + '. ' + token;
+                badge.title = '正面概率: ' + (points[i] ? (points[i].positive_prob * 100).toFixed(1) + '%' : 'N/A');
+
+                // 高亮决策点
+                if (lineChartData.decision_step === i) {
+                    badge.classList.add('active');
+                }
+
+                // 点击高亮对应图表数据点
+                badge.onclick = function() {
+                    document.querySelectorAll('.token-badge').forEach(b => b.classList.remove('active'));
+                    badge.classList.add('active');
+                    if (myChart) {
+                        myChart.dispatchAction({type: 'showTip', seriesIndex: 0, dataIndex: i});
+                    }
+                };
+
+                container.appendChild(badge);
+            });
+
+            if (tokens.length > maxDisplay) {
+                const more = document.createElement('span');
+                more.className = 'token-badge';
+                more.textContent = '... 共' + tokens.length + '个词';
+                container.appendChild(more);
+            }
+        }
+
+        /** 更新右侧结果面板 */
+        function updateResultPanel(data) {
+            const panel = document.getElementById('result-panel');
+            const fp = data.final_prediction;
+            const dp = data.decision_point;
+            const st = data.statistics;
+
+            let html = '';
+
+            // 最终预测
+            html += '<div class="result-section">';
+            html += '<div class="result-label">最终预测</div>';
+            const clsName = fp.class === 'positive' ? '正面 (Positive)' : '负面 (Negative)';
+            const clsColor = fp.class === 'positive' ? 'positive' : 'negative';
+            html += `<div class="result-value ${clsColor}">${clsName}</div>`;
+            html += `<div class="info-row">正面概率: ${(fp.positive_prob * 100).toFixed(2)}%</div>`;
+            html += `<div class="info-row">负面概率: ${(fp.negative_prob * 100).toFixed(2)}%</div>`;
+            html += '</div>';
+
+            // 决策定型点
+            html += '<div class="result-section">';
+            html += '<div class="result-label">决策定型点</div>';
+            if (dp.step >= 0) {
+                html += `<div class="stat-item"><span class="stat-label">位置</span><span class="stat-value">第 ${dp.step + 1} 步</span></div>`;
+                html += `<div class="stat-item"><span class="stat-label">类型</span><span class="stat-value">${dp.type === 'positive' ? '正向决策' : '负向决策'}</span></div>`;
+                html += `<div class="stat-item"><span class="stat-label">置信度</span><span class="stat-value">${(dp.confidence * 100).toFixed(1)}%</span></div>`;
+            } else {
+                html += '<div class="info-row">未检测到明确决策点</div>';
+            }
+            html += '</div>';
+
+            // 统计信息
+            html += '<div class="result-section">';
+            html += '<div class="result-label">时序统计</div>';
+            html += `<div class="stat-item"><span class="stat-label">最高正面概率</span><span class="stat-value">${(st.max_prob * 100).toFixed(1)}%</span></div>`;
+            html += `<div class="stat-item"><span class="stat-label">最低正面概率</span><span class="stat-value">${(st.min_prob * 100).toFixed(1)}%</span></div>`;
+            html += `<div class="stat-item"><span class="stat-label">最终时刻概率</span><span class="stat-value">${(st.final_prob * 100).toFixed(1)}%</span></div>`;
+            html += `<div class="stat-item"><span class="stat-label">概率波动范围</span><span class="stat-value">${(st.prob_range * 100).toFixed(1)}%</span></div>`;
+            html += '</div>';
+
+            // 实际长度
+            html += `<div class="info-row" style="margin-top:8px">文本长度: ${data.actual_length} 个词</div>`;
+
+            panel.innerHTML = html;
+        }
+
+        // ==================== 因果干预 ====================
+
+        /** 运行因果干预实验 */
+        async function runIntervention() {
+            const text = document.getElementById('input-text').value.trim();
+            if (!text) {
+                showStatus('请先输入文本', 'error');
+                return;
+            }
+
+            const btn = document.getElementById('btn-intervene');
+            btn.disabled = true;
+            btn.textContent = '干预中...';
+
+            try {
+                const interventionType = document.getElementById('intervention-type').value;
+                const dimsStr = document.getElementById('intervention-dims').value.trim();
+                const stepsStr = document.getElementById('intervention-steps').value.trim();
+                const strength = document.getElementById('intervention-strength').value.trim();
+
+                const body = {
+                    text: text,
+                    intervention_type: interventionType,
+                    dim_indices: dimsStr.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n)),
+                };
+
+                if (stepsStr) {
+                    body.timesteps = stepsStr.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
+                }
+                if (interventionType === 'enhance' && strength) {
+                    body.strength = parseFloat(strength) || 1.5;
+                }
+
+                const resp = await fetch('/api/intervene', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(body)
+                });
+                const json = await resp.json();
+
+                if (json.success) {
+                    updateInterventionChart(json.data);
+                    updateInterventionResult(json.data);
+                    hideStatus();
+                } else {
+                    showStatus(json.error || '干预失败', 'error');
+                }
+            } catch (e) {
+                showStatus('网络请求失败: ' + e.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '执行干预';
+            }
+        }
+
+        /** 更新干预对比图 */
+        function updateInterventionChart(data) {
+            document.getElementById('chart-empty').style.display = 'none';
+
+            const steps = data.original.timestep_pos_probs.map(function(_, i) { return i + 1; });
+            const originalProbs = data.original.timestep_pos_probs;
+            const intervenedProbs = data.intervened.timestep_pos_probs;
+
+            const option = {
+                tooltip: {trigger: 'axis'},
+                grid: {left: 60, right: 30, top: 40, bottom: 50},
+                legend: {data: ['原始', '干预后'], top: 10},
+                xAxis: {
+                    type: 'category',
+                    data: steps,
+                    name: '时间步',
+                    axisLabel: {fontSize: 10}
+                },
+                yAxis: {
+                    type: 'value',
+                    name: '正面概率',
+                    min: 0, max: 1,
+                    axisLabel: {formatter: function(v) { return (v * 100).toFixed(0) + '%'; }}
+                },
+                series: [
+                    {
+                        name: '原始',
+                        type: 'line',
+                        data: originalProbs,
+                        smooth: false,
+                        symbol: 'circle', symbolSize: 4,
+                        lineStyle: {color: '#1890ff', width: 2},
+                        itemStyle: {color: '#1890ff'}
+                    },
+                    {
+                        name: '干预后',
+                        type: 'line',
+                        data: intervenedProbs,
+                        smooth: false,
+                        symbol: 'diamond', symbolSize: 4,
+                        lineStyle: {color: '#ff4d4f', width: 2, type: 'dashed'},
+                        itemStyle: {color: '#ff4d4f'}
+                    }
+                ]
+            };
+
+            myChart.setOption(option, true);
+        }
+
+        /** 更新右侧干预结果 */
+        function updateInterventionResult(data) {
+            const panel = document.getElementById('result-panel');
+
+            let html = '<div class="result-section">';
+            html += '<div class="result-label">干预实验对比</div>';
+            html += `<div class="info-row">干预类型: <b>${data.intervention.type === 'ablation' ? '维度消融' : '定向增强'}</b></div>`;
+            html += `<div class="info-row">目标维度: ${data.intervention.dim_indices.join(', ')}</div>`;
+            if (data.intervention.strength) {
+                html += `<div class="info-row">增强强度: ${data.intervention.strength}</div>`;
+            }
+            html += '</div>';
+
+            // 原始预测
+            html += '<div class="result-section">';
+            html += '<div class="result-label" style="color:#1890ff">原始预测</div>';
+            html += `<div class="stat-item"><span class="stat-label">类别</span><span class="stat-value" style="color:#1890ff">${data.original.prediction}</span></div>`;
+            html += `<div class="stat-item"><span class="stat-label">正面概率</span><span class="stat-value">${(data.original.positive_prob * 100).toFixed(1)}%</span></div>`;
+            html += '</div>';
+
+            // 干预后预测
+            html += '<div class="result-section">';
+            html += '<div class="result-label" style="color:#ff4d4f">干预后预测</div>';
+            html += `<div class="stat-item"><span class="stat-label">类别</span><span class="stat-value" style="color:#ff4d4f">${data.intervened.prediction}</span></div>`;
+            html += `<div class="stat-item"><span class="stat-label">正面概率</span><span class="stat-value">${(data.intervened.positive_prob * 100).toFixed(1)}%</span></div>`;
+            html += '</div>';
+
+            // 预测是否翻转
+            html += '<div class="result-section">';
+            html += '<div class="result-label">预测变化</div>';
+            if (data.prediction_flipped) {
+                html += '<div class="error-msg" style="margin:4px 0">预测已翻转！</div>';
+            } else {
+                html += '<div class="success-msg" style="margin:4px 0">预测未翻转</div>';
+            }
+            html += '</div>';
+
+            panel.innerHTML = html;
+        }
+
+        // ==================== 辅助UI函数 ====================
+
+        function showChartLoading(show) {
+            document.getElementById('chart-loading').style.display = show ? 'flex' : 'none';
+            if (show) {
+                document.getElementById('chart-empty').style.display = 'none';
+            }
+        }
+
+        function showStatus(msg, type) {
+            const area = document.getElementById('status-area');
+            const cls = type === 'error' ? 'error-msg' : 'success-msg';
+            area.innerHTML = `<div class="${cls}">${msg}</div>`;
+        }
+
+        function hideStatus() {
+            document.getElementById('status-area').innerHTML = '';
+        }
+    </script>
+</body>
+</html>
