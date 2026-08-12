@@ -1,225 +1,285 @@
 """
-因果干预模块
+intervention.py —— 因果干预模块（v3 事后特征干预版）
+====================================================
+在模型推理过程中对中间隐状态进行干预，验证特定维度/时间步
+对最终决策的因果影响。
+
+核心改进（v2→v3）：
+v2 通过逐时间步 LSTM 前向传播修改 hidden+cell state，但双向 LSTM
+反向层无法在逐时间步模式下访问未来上下文，导致 stepwise 输出与
+full forward 输出不一致（即使无干预也存在偏差）。
+
+v3 采用"事后特征干预"(Post-hoc Feature Intervention)：
+1. 先完整跑 BiLSTM → all_hidden 含完整双向上下文
+2. 在 all_hidden 上修改目标步特征（消融/增强）
+3. 重新走分类头（池化 + FC）得到干预后预测
+
+由于全局最大池化选取各维度在整个时间轴上的最大值，消融掉某步
+特征后池化层会"看向"其他时间步——自然模拟了"移除该步信息后
+模型依赖什么做决策"的因果问题。
+
 实现两种干预方式：
-1. 维度消融：将指定层/时间步隐藏状态的对应语义维度置零
-2. 定向增强：通过强度参数增减指定语义维度的激活幅值
-所有干预仅修改中间激活值，不改动模型权重
+1. 维度消融 (Ablation)：指定时间步的隐藏状态缩放至零/弱化
+2. 定向增强 (Amplification)：放大指定时间步的隐藏状态
+
+答辩要点：
+- 干预实验回答了"相关性 ≠ 因果性"的问题：
+  Logit Lens 显示某步置信度高，但未必是"该步导致了决策"；
+  消融掉该步后若预测显著变化 → 因果证据。
+- 事后干预在 all_hidden（最终特征）层面操作，保持 BiLSTM 双向
+  上下文完整性，干预效果纯粹归因于分类头对该步特征的依赖程度。
 """
 
 import torch
 import torch.nn.functional as F
-import numpy as np
-from src.utils import tensor_to_list
+
+# 导入 probe 模块的 extract_step_logits
+import sys
+import os
+sys.path.insert(0, os.path.dirname(__file__))
+from probe import extract_step_logits
 
 
-def intervene_ablation(model, hidden_states, target_dim_indices, target_timesteps=None):
+def intervene_hidden(hidden_states, step_indices, dim_indices=None, mode="ablate", strength=0.0):
     """
-    维度消融干预：将隐藏状态中指定维度在指定时间步上的值置零
-    参数：
-        model: BiLSTM模型（保留接口兼容）
-        hidden_states: 隐藏状态张量 [seq_len, hidden_dim]
-        target_dim_indices: 要消融的维度索引列表，如 [0, 10, 50]
-        target_timesteps: 要消融的时间步列表，None表示全部时间步
-    返回：
-        intervened_hidden: 干预后的隐藏状态（与原张量同形状）
+    对指定时间步/维度的隐藏状态进行干预（静态版本——仅修改已产生的隐状态）。
+
+    此函数作为底层工具，不涉及模型前向传播。
+    推荐使用 intervention_analysis() 进行完整的因果干预实验。
+
+    参数:
+        hidden_states:  (batch_size, seq_len, hidden_dim) 原始隐藏状态
+        step_indices:   list[int] 要干预的时间步索引（0-based）
+        dim_indices:    list[int] 或 None。
+                        指定时仅干预特定维度；None 时干预全部维度。
+        mode:           "ablate" 或 "amplify"
+        strength:       float。消融时为置零值（默认0），增强时为放大系数
+
+    返回:
+        modified_hidden: (B, T, D) 干预后的隐藏状态（深拷贝）
     """
-    hidden_copy = hidden_states.clone()
+    modified = hidden_states.clone()
+    B, T, D = modified.shape
 
-    if target_timesteps is None:
-        target_timesteps = list(range(hidden_copy.size(0)))
-
-    for t in target_timesteps:
-        if t < hidden_copy.size(0):
-            for dim in target_dim_indices:
-                if dim < hidden_copy.size(1):
-                    hidden_copy[t, dim] = 0.0
-
-    return hidden_copy
-
-
-def intervene_enhancement(model, hidden_states, target_dim_indices, target_timesteps=None,
-                          strength=1.5):
-    """
-    定向增强干预：按强度参数增减指定语义维度的激活幅值
-    参数：
-        model: BiLSTM模型（保留接口兼容）
-        hidden_states: 隐藏状态张量 [seq_len, hidden_dim]
-        target_dim_indices: 要增强的维度索引列表
-        target_timesteps: 要干预的时间步列表，None表示全部时间步
-        strength: 增强强度系数（>1放大，<1缩小，0等效消融）
-    返回：
-        intervened_hidden: 干预后的隐藏状态
-    """
-    hidden_copy = hidden_states.clone()
-
-    if target_timesteps is None:
-        target_timesteps = list(range(hidden_copy.size(0)))
-
-    for t in target_timesteps:
-        if t < hidden_copy.size(0):
-            for dim in target_dim_indices:
-                if dim < hidden_copy.size(1):
-                    hidden_copy[t, dim] = hidden_copy[t, dim] * strength
-
-    return hidden_copy
-
-
-def compute_probs_from_hidden(model, hidden_states):
-    """
-    从隐藏状态计算每个时间步的分类概率（复用probe中的分类头应用逻辑）
-    参数：
-        model: BiLSTM模型
-        hidden_states: [seq_len, hidden_dim]
-    返回：
-        pos_probs: 每个时间步的正面概率列表
-    """
-    model.eval()
-    with torch.no_grad():
-        if hidden_states.dim() == 2:
-            hidden_states = hidden_states.unsqueeze(0)  # [1, seq_len, hidden_dim]
-
-        seq_len = hidden_states.size(1)
-        probs_list = []
-
-        for t in range(seq_len):
-            h_t = hidden_states[:, t, :]
-            out = model.fc1(h_t)
-            out = model.relu(out)
-            out = model.dropout(out)
-            logits_t = model.fc2(out)
-            prob_t = F.softmax(logits_t, dim=-1)  # [1, num_classes]
-            probs_list.append(float(prob_t[0, 1].item()))  # 正面概率
-
-    return probs_list
-
-
-def run_intervention_experiment(model, text, word2idx, intervention_type,
-                                 dim_indices, timesteps=None, strength=1.5,
-                                 max_len=500, device='cpu'):
-    """
-    运行一次完整的因果干预实验，返回干预前后对比
-    参数：
-        model: BiLSTM模型
-        text: 输入文本
-        word2idx: 词汇表
-        intervention_type: 'ablation' 或 'enhance'
-        dim_indices: 目标维度索引列表
-        timesteps: 目标时间步列表
-        strength: 增强强度（仅enhance模式使用）
-        max_len: 最大序列长度
-        device: 计算设备
-    返回：
-        result: 干预前后对比结果字典
-    """
-    from src.utils import clean_text, tokenize
-
-    # 文本预处理
-    cleaned = clean_text(text)
-    tokens = tokenize(cleaned)
-    tokens = tokens[:max_len]
-    actual_len = len(tokens)
-
-    # 转换为索引
-    unk_idx = word2idx.get('<unk>', 1)
-    pad_idx = word2idx.get('<pad>', 0)
-    indices = [word2idx.get(t, unk_idx) for t in tokens]
-    pad_len = max_len - len(indices)
-    if pad_len > 0:
-        indices = indices + [pad_idx] * pad_len
-
-    indices_tensor = torch.tensor([indices], dtype=torch.long).to(device)
-
-    model.eval()
-    with torch.no_grad():
-        # Step 1: 原始前向传播
-        # 需要内联前向传播以获取中间隐藏状态
-        embedded = model.embedding(indices_tensor)  # [1, seq_len, E]
-
-        lengths_tensor = torch.tensor([actual_len], dtype=torch.long)
-        lengths_sorted, perm_idx = lengths_tensor.sort(0, descending=True)
-        embedded_sorted = embedded[perm_idx]
-        packed = torch.nn.utils.rnn.pack_padded_sequence(
-            embedded_sorted, lengths_sorted.cpu(), batch_first=True
-        )
-        lstm_out_packed, _ = model.lstm(packed)
-        lstm_out, _ = torch.nn.utils.rnn.pad_packed_sequence(
-            lstm_out_packed, batch_first=True, total_length=max_len
-        )
-        _, unperm_idx = perm_idx.sort(0)
-        lstm_out = lstm_out[unperm_idx]
-
-        original_hidden = lstm_out.squeeze(0)  # [max_len, hidden_dim]
-
-        # 原始最终预测
-        pooled, _ = torch.max(lstm_out, dim=1)
-        out = model.fc1(pooled)
-        out = model.relu(out)
-        out = model.dropout(out)
-        original_logits = model.fc2(out)
-        original_pred = int(torch.argmax(original_logits, dim=-1).item())
-        original_probs = F.softmax(original_logits, dim=-1)
-
-        # Step 2: 计算原始时间步概率
-        original_timestep_probs = compute_probs_from_hidden(model, original_hidden)
-
-        # Step 3: 施加干预
-        if intervention_type == 'ablation':
-            intervened_hidden = intervene_ablation(
-                model, original_hidden,
-                target_dim_indices=dim_indices,
-                target_timesteps=timesteps if timesteps else list(range(actual_len))
-            )
-        elif intervention_type == 'enhance':
-            intervened_hidden = intervene_enhancement(
-                model, original_hidden,
-                target_dim_indices=dim_indices,
-                target_timesteps=timesteps if timesteps else list(range(actual_len)),
-                strength=strength
-            )
+    for t in step_indices:
+        if t < 0 or t >= T:
+            continue
+        if dim_indices is None:
+            slice_obj = slice(None)
         else:
-            raise ValueError(f"不支持的干预类型: {intervention_type}，仅支持 'ablation' 或 'enhance'")
+            slice_obj = dim_indices
 
-        # Step 4: 干预后的最终预测
-        intervened_hidden_3d = intervened_hidden.unsqueeze(0)  # [1, max_len, H]
-        pooled_int, _ = torch.max(intervened_hidden_3d, dim=1)
-        out_int = model.fc1(pooled_int)
-        out_int = model.relu(out_int)
-        out_int = model.dropout(out_int)
-        intervened_logits = model.fc2(out_int)
-        intervened_pred = int(torch.argmax(intervened_logits, dim=-1).item())
-        intervened_probs = F.softmax(intervened_logits, dim=-1)
+        if mode == "ablate":
+            modified[:, t, slice_obj] = strength
+        elif mode == "amplify":
+            modified[:, t, slice_obj] *= (1.0 + strength)
+        else:
+            raise ValueError(f"未知干预模式: {mode}，可选 'ablate' 或 'amplify'")
 
-        # Step 5: 干预后的时间步概率
-        intervened_timestep_probs = compute_probs_from_hidden(model, intervened_hidden)
+    return modified
 
-    # 截取实际长度
-    original_pos_probs = original_timestep_probs[:actual_len]
-    intervened_pos_probs = intervened_timestep_probs[:actual_len]
 
-    # 构建结果
-    result = {
-        'text': text,
-        'tokens': tokens,
-        'actual_length': actual_len,
-        'intervention': {
-            'type': intervention_type,
-            'dim_indices': dim_indices,
-            'timesteps': timesteps if timesteps else list(range(actual_len)),
-            'strength': strength if intervention_type == 'enhance' else None,
-        },
-        'original': {
-            'prediction': 'positive' if original_pred == 1 else 'negative',
-            'positive_prob': round(float(original_probs[0, 1].item()), 4),
-            'negative_prob': round(float(original_probs[0, 0].item()), 4),
-            'timestep_pos_probs': [round(p, 4) for p in original_pos_probs],
-        },
-        'intervened': {
-            'prediction': 'positive' if intervened_pred == 1 else 'negative',
-            'positive_prob': round(float(intervened_probs[0, 1].item()), 4),
-            'negative_prob': round(float(intervened_probs[0, 0].item()), 4),
-            'timestep_pos_probs': [round(p, 4) for p in intervened_pos_probs],
-        },
-        'prediction_flipped': original_pred != intervened_pred,
+def intervention_analysis(model, x, word2idx, step_indices,
+                           mode="ablate", strength=0.0):
+    """
+    执行一次完整干预实验：原始双向推理 vs 事后特征干预推理。
+
+    【核心流程（v3 事后干预）】
+    1. 调用 model(x) 原始双向 LSTM 前向 → 得到 all_hidden（双向上下文完整）
+    2. 从 all_hidden 提取原始 step_probs 全轨迹
+    3. 调用 model.forward_posthoc_intervene()：
+       - 在 all_hidden 上修改干预点的特征
+       - 重新走分类头得到干预后分类结果
+    4. 从干预后 hidden 提取干预后 step_probs 全轨迹
+    5. 比较两条轨迹 + 最终预测差异
+
+    【关键优势】
+    - 原始轨迹与干预轨迹共享同一个 BiLSTM 全序列前向，
+      双向上下文完全一致，干预效果纯粹来自特征修改
+    - 干预点的 step_prob 直接反映该步特征被修改后的效果
+    - 其他位置的 step_prob 不变（因为它们的 hidden 没被修改）
+
+    参数:
+        model:          BiLSTMSentiment 模型
+        x:              (seq_len,) 或 (1, seq_len) 输入索引
+        word2idx:       词汇表
+        step_indices:   list[int] 干预的时间步
+        mode:           "ablate" | "amplify"
+        strength:       float
+
+    返回:
+        dict: {
+            # 最终预测对比
+            "original_pred":    int (0/1),
+            "original_prob":    float,
+            "intervened_pred":  int (0/1),
+            "intervened_prob":  float,
+            "prob_shift":       float,    # 概率变化量（正=向正面偏移）
+            "flipped":          bool,     # 预测是否翻转
+
+            # 全时序轨迹（前端渲染双折线图用）
+            "tokens":                 [...],   # 词元列表（跳过pad）
+            "original_step_probs":   [...],   # 原始每步正面概率
+            "intervened_step_probs": [...],   # 干预后每步正面概率
+        }
+    """
+    model.eval()
+    device = next(model.parameters()).device
+    if x.dim() == 1:
+        x = x.unsqueeze(0)
+    x = x.to(device)
+
+    with torch.no_grad():
+        # ── 1. 原始双向推理（标准 forward）──
+        logits_orig, hidden_orig = model(x)
+        prob_orig = torch.sigmoid(logits_orig[0, 0]).item()
+        pred_orig = 1 if prob_orig >= 0.5 else 0
+
+        # 原始每时间步概率（基于完整双向上下文）
+        _, step_probs_orig_t = extract_step_logits(model, hidden_orig)
+
+        # ── 2. 事后特征干预推理 ──
+        logits_intv, hidden_intv = model.forward_posthoc_intervene(
+            x,
+            intervene_steps=step_indices,
+            intervene_mode=mode,
+            intervene_strength=strength,
+        )
+        prob_intv = torch.sigmoid(logits_intv[0, 0]).item()
+        pred_intv = 1 if prob_intv >= 0.5 else 0
+
+        # 干预后每时间步概率
+        _, step_probs_intv_t = extract_step_logits(model, hidden_intv)
+
+    # ── 3. 提取非 pad token ──
+    pad_idx = word2idx.get("<pad>", 0)
+    tokens_raw = x[0].cpu().tolist()
+    idx2word = {v: k for k, v in word2idx.items()}
+
+    tokens = []
+    orig_probs = []
+    intv_probs = []
+    for i, idx in enumerate(tokens_raw):
+        if idx != pad_idx:
+            tokens.append(idx2word.get(idx, "<unk>"))
+            orig_probs.append(round(step_probs_orig_t[0, i].item(), 4))
+            intv_probs.append(round(step_probs_intv_t[0, i].item(), 4))
+
+    prob_shift = prob_intv - prob_orig
+
+    return {
+        "original_pred": pred_orig,
+        "original_prob": round(prob_orig, 4),
+        "intervened_pred": pred_intv,
+        "intervened_prob": round(prob_intv, 4),
+        "prob_shift": round(prob_shift, 4),
+        "flipped": pred_orig != pred_intv,
+        "tokens": tokens,
+        "original_step_probs": orig_probs,
+        "intervened_step_probs": intv_probs,
     }
 
-    return result
+
+def scan_all_positions(model, x, word2idx):
+    """
+    全局位置扫描：逐非填充位置做单步消融，计算 ΔP。
+
+    【v3 优化版】
+    - 只需一次完整 BiLSTM 前向传播（而非每位置一次）
+    - 对每个位置克隆 all_hidden、修改该位置、重新走分类头
+    - 性能：O(1) BiLSTM + O(n) 分类头，远优于旧版 O(n) BiLSTM
+
+    参数:
+        model:    BiLSTMSentiment
+        x:        (seq_len,) 或 (1, seq_len)
+        word2idx: 词汇表
+
+    返回:
+        list[dict]: [
+            {
+                "position": int,
+                "token": str,
+                "original_prob": float,
+                "intervened_prob": float,
+                "prob_shift": float,
+            },
+            ...
+        ]
+    """
+    model.eval()
+    device = next(model.parameters()).device
+    if x.dim() == 1:
+        x = x.unsqueeze(0)
+    x = x.to(device)
+
+    pad_idx = word2idx.get("<pad>", 0)
+    tokens_raw = x[0].cpu().tolist()
+    idx2word = {v: k for k, v in word2idx.items()}
+
+    with torch.no_grad():
+        # ── 一次完整 BiLSTM 前向 ──
+        _, all_hidden = model(x)  # (1, L, H*D)
+
+        # 原始分类结果
+        pooled_orig = torch.max(all_hidden, dim=1).values
+        fc1_orig = F.relu(model.fc1(pooled_orig))
+        fc1_orig = model.fc_dropout(fc1_orig)
+        logits_orig = model.fc2(fc1_orig)
+        prob_orig = torch.sigmoid(logits_orig[0, 0]).item()
+
+    results = []
+    for t, idx in enumerate(tokens_raw):
+        if idx == pad_idx:
+            continue
+
+        # 对该位置做单步消融（仅修改 all_hidden，重算分类头）
+        with torch.no_grad():
+            modified = all_hidden.clone()
+            modified[:, t, :] = 0.0  # 完全消融该位置
+
+            pooled = torch.max(modified, dim=1).values
+            fc1_out = F.relu(model.fc1(pooled))
+            fc1_out = model.fc_dropout(fc1_out)
+            logits = model.fc2(fc1_out)
+            prob_intv = torch.sigmoid(logits[0, 0]).item()
+
+        results.append({
+            "position": t,
+            "token": idx2word.get(idx, "<unk>"),
+            "original_prob": round(prob_orig, 4),
+            "intervened_prob": round(prob_intv, 4),
+            "prob_shift": round(prob_intv - prob_orig, 4),
+        })
+
+    return results
+
+
+def batch_ablation_scan(model, x, word2idx, step_indices_list):
+    """
+    批量消融扫描：对多组时间步分别做消融，汇总效果。
+
+    参数:
+        step_indices_list: list[list[int]] 每组要消融的时间步
+
+    返回:
+        list[dict]: 每组干预的结果
+    """
+    results = []
+    for step_indices in step_indices_list:
+        r = intervention_analysis(
+            model, x, word2idx,
+            step_indices=step_indices,
+            mode="ablate", strength=0.0
+        )
+        r["ablated_steps"] = step_indices
+        results.append(r)
+    return results
+
+
+if __name__ == "__main__":
+    print("intervention.py —— 因果干预模块（v3 事后特征干预版）已加载。")
+    print("核心改进：先完整跑 BiLSTM，再在 all_hidden 上干预 → 双向上下文一致")
+    print("使用方法:")
+    print("  intervention_analysis(model, x, word2idx, [t1,t2], mode='ablate')")
+    print("  scan_all_positions(model, x, word2idx)")
+    print("  batch_ablation_scan(model, x, word2idx, [[0],[1],[0,1,2],...])")

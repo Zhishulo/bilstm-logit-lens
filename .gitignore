@@ -10,6 +10,7 @@ env/
 data/
 checkpoints/
 experiments_output/
+logs/
 
 # IDE / 系统文件
 .idea/

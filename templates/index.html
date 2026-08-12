@@ -1,589 +1,995 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>BiLSTM Logit Lens - 可解释性可视化系统</title>
-    <!-- ECharts 本地托管，避免CDN网络问题 -->
-    <script src="{{ url_for('static', filename='echarts.min.js') }}"></script>
-    <style>
-        *{margin:0;padding:0;box-sizing:border-box}
-        body{font-family:'Segoe UI','Microsoft YaHei',sans-serif;background:#f0f2f5;color:#333}
-        .header{background:linear-gradient(135deg,#1a1a2e,#16213e);color:#fff;padding:16px 24px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.15)}
-        .header h1{font-size:22px;font-weight:600}
-        .header p{font-size:13px;opacity:.75;margin-top:4px}
-        .main-container{display:flex;height:calc(100vh - 80px);gap:16px;padding:16px}
-        .panel{background:#fff;border-radius:10px;box-shadow:0 2px 12px rgba(0,0,0,.08);overflow:hidden}
-        .panel-header{background:#fafafa;padding:12px 16px;border-bottom:1px solid #eee;font-weight:600;font-size:14px;color:#555}
-        .panel-body{padding:16px;overflow-y:auto}
-        /* 左侧面板 */
-        .left-panel{width:340px;flex-shrink:0;display:flex;flex-direction:column}
-        .left-panel .panel-body{flex:1;overflow-y:auto}
-        /* 中间面板 */
-        .center-panel{flex:1;display:flex;flex-direction:column;min-width:0}
-        .center-panel .panel-body{flex:1;overflow-y:auto;display:flex;flex-direction:column}
-        #chart-container{flex:1;min-height:300px}
-        .token-bar{margin-top:12px;display:flex;flex-wrap:wrap;gap:4px;max-height:120px;overflow-y:auto;padding:4px}
-        .token-badge{display:inline-block;padding:2px 8px;background:#e8f4fd;border-radius:12px;font-size:11px;cursor:pointer;transition:all .2s}
-        .token-badge:hover{background:#b3d9ff}
-        .token-badge.active{background:#1890ff;color:#fff}
-        /* 右侧面板 */
-        .right-panel{width:320px;flex-shrink:0;display:flex;flex-direction:column}
-        .right-panel .panel-body{flex:1;overflow-y:auto}
-        /* 表单控件 */
-        textarea{width:100%;min-height:120px;padding:10px;border:1px solid #d9d9d9;border-radius:6px;resize:vertical;font-size:13px;line-height:1.5;font-family:inherit}
-        textarea:focus{outline:none;border-color:#1890ff;box-shadow:0 0 0 2px rgba(24,144,255,.2)}
-        .btn{display:inline-block;padding:8px 18px;border:none;border-radius:6px;font-size:13px;cursor:pointer;transition:all .2s;font-weight:500}
-        .btn-primary{background:#1890ff;color:#fff;width:100%}
-        .btn-primary:hover{background:#40a9ff}
-        .btn-primary:disabled{background:#91caff;cursor:not-allowed}
-        .btn-preset{background:#f5f5f5;color:#555;border:1px solid #d9d9d9;margin:2px;font-size:12px;padding:6px 12px}
-        .btn-preset:hover{background:#e6f7ff;border-color:#91caff;color:#1890ff}
-        .btn-sm{padding:4px 12px;font-size:12px}
-        .btn-danger{background:#ff4d4f;color:#fff}
-        .btn-danger:hover{background:#ff7875}
-        /* 干预面板 */
-        .intervention-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
-        .intervention-row label{font-size:12px;white-space:nowrap;min-width:50px;color:#666}
-        .intervention-row input{flex:1;min-width:80px;padding:5px 8px;border:1px solid #d9d9d9;border-radius:4px;font-size:12px}
-        .intervention-row select{padding:5px 8px;border:1px solid #d9d9d9;border-radius:4px;font-size:12px}
-        /* 结果展示 */
-        .result-section{margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid #f0f0f0}
-        .result-section:last-child{border-bottom:none}
-        .result-label{font-size:12px;color:#999;margin-bottom:4px}
-        .result-value{font-size:18px;font-weight:700}
-        .result-value.positive{color:#52c41a}
-        .result-value.negative{color:#ff4d4f}
-        .stat-item{display:flex;justify-content:space-between;padding:6px 0;font-size:12px;border-bottom:1px dashed #f5f5f5}
-        .stat-label{color:#999}
-        .stat-value{font-weight:600;color:#333}
-        /* 加载与错误 */
-        .loading{display:flex;align-items:center;justify-content:center;padding:40px;color:#999;font-size:13px}
-        .loading::before{content:'';display:inline-block;width:20px;height:20px;border:2px solid #ddd;border-top-color:#1890ff;border-radius:50%;animation:spin .8s linear infinite;margin-right:10px}
-        @keyframes spin{to{transform:rotate(360deg)}}
-        .error-msg{padding:12px;background:#fff2f0;border:1px solid #ffccc7;border-radius:6px;color:#ff4d4f;font-size:13px;margin:8px 0}
-        .success-msg{padding:12px;background:#f6ffed;border:1px solid #b7eb8f;border-radius:6px;color:#52c41a;font-size:13px;margin:8px 0}
-        .info-row{font-size:12px;color:#888;margin:4px 0}
-        /* 滚动条 */
-        ::-webkit-scrollbar{width:6px}
-        ::-webkit-scrollbar-thumb{background:#ccc;border-radius:3px}
-        ::-webkit-scrollbar-thumb:hover{background:#aaa}
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BiLSTM Logit Lens — 情感分类可解释性演示</title>
+<script src="/static/echarts.min.js"></script>
+<style>
+:root {
+    --bg: #f0f2f5; --card: #ffffff; --border: #e8e8e8; --text: #2d3436;
+    --primary: #0984e3; --positive: #00b894; --negative: #e17055;
+    --accent: #6c5ce7; --warn: #fdcb6e;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family: -apple-system,"Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); height:100vh; overflow:hidden; }
+.header {
+    background: linear-gradient(135deg, #1a1a2e, #16213e, #0f3460);
+    color:#fff; padding:8px 20px; display:flex; align-items:center; justify-content:space-between;
+    font-size:15px; font-weight:600; letter-spacing:0.5px;
+}
+.header .sub { font-size:11px; opacity:0.65; font-weight:400; }
+.header .badge { background:var(--positive); color:#fff; padding:2px 10px; border-radius:10px; font-size:11px; }
+.container { display:flex; height:calc(100vh - 44px); gap:10px; padding:10px; }
+.panel { background:var(--card); border-radius:10px; box-shadow:0 1px 8px rgba(0,0,0,0.05); padding:14px; display:flex; flex-direction:column; overflow-y:auto; }
+.panel-left  { width:290px; flex-shrink:0; }
+.panel-mid   { flex:1; min-width:450px; }
+.panel-right { width:300px; flex-shrink:0; }
+.panel-title {
+    font-size:14px; font-weight:700; margin-bottom:10px; padding-bottom:6px;
+    border-bottom:2px solid var(--primary); color:var(--primary); display:flex; align-items:center; gap:6px;
+}
+/* ── 左侧 ── */
+textarea {
+    width:100%; height:100px; border:1.5px solid var(--border); border-radius:8px; padding:8px;
+    font-size:12px; resize:vertical; font-family:inherit; transition:border 0.2s;
+}
+textarea:focus { outline:none; border-color:var(--primary); box-shadow:0 0 0 3px rgba(9,132,227,0.08); }
+.section-label { font-size:11px; color:#636e72; margin:10px 0 4px; font-weight:700; text-transform:uppercase; letter-spacing:0.3px; }
+.preset-btn {
+    display:block; width:100%; padding:5px 8px; margin-bottom:3px; border:1px solid var(--border);
+    border-radius:5px; background:#fafbfc; cursor:pointer; font-size:11px; text-align:left;
+    transition:all 0.15s; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.preset-btn:hover { background:#e8f4fd; border-color:var(--primary); }
+.tag { display:inline-block; padding:1px 5px; border-radius:3px; font-size:9px; color:#fff; margin-right:4px; font-weight:600; }
+.tag-pos{background:var(--positive)}.tag-neg{background:var(--negative)}.tag-mix{background:var(--accent)}
+.btn {
+    padding:9px 18px; border:none; border-radius:7px; font-size:13px; font-weight:600;
+    cursor:pointer; transition:all 0.2s; width:100%;
+}
+.btn-analyze { background:var(--primary); color:#fff; margin-top:8px; }
+.btn-analyze:hover { background:#0873c4; transform:translateY(-1px); }
+.btn-analyze:disabled { background:#b0bec5; cursor:not-allowed; transform:none; }
+.btn-compare {
+    background:#fff; color:var(--accent); border:1.5px solid var(--accent); margin-top:6px; font-size:12px;
+}
+.btn-compare:hover { background:var(--accent); color:#fff; }
+.intv-row { display:flex; gap:6px; align-items:center; margin-bottom:6px; font-size:11px; }
+.intv-row input, .intv-row select { width:55px; padding:3px 5px; border:1px solid var(--border); border-radius:4px; font-size:11px; }
+.btn-intv { padding:5px 10px; background:var(--accent); color:#fff; border:none; border-radius:5px; font-size:11px; cursor:pointer; flex:1; }
+.btn-intv:hover { background:#5b4fcf; }
+.btn-scan { padding:5px 10px; background:#e17055; color:#fff; border:none; border-radius:5px; font-size:11px; cursor:pointer; flex:1; }
+.btn-scan:hover { background:#c0392b; }
+.status-msg { margin-top:6px; padding:5px 8px; border-radius:5px; font-size:11px; display:none; }
+.status-msg.error { background:#ffeaa7; color:#d63031; display:block; }
+.status-msg.success { background:#dfe6e9; color:var(--text); display:block; }
+/* ── 中间 ── */
+.chart-row { display:flex; flex-direction:column; gap:8px; flex:1; min-height:0; }
+.chart-box {
+    flex:1; min-height:250px; border:1px solid var(--border); border-radius:8px;
+    background:#fafbfc; position:relative;
+    transition: flex 0.25s, min-height 0.25s, height 0.25s;
+}
+.chart-box.collapsed {
+    flex:0; min-height:0; height:40px; overflow:hidden;
+}
+/* ★ 关键修复：不用 display:none（会销毁ECharts渲染上下文），只用 overflow:hidden 隐藏 */
+.chart-box.collapsed .chart-inner {
+    visibility: hidden;
+    pointer-events: none;
+    height: 0;
+    overflow: hidden;
+}
+.chart-box.collapsed .loading-overlay {
+    display: none;
+}
+.chart-toggle {
+    position:absolute; top:6px; right:10px; z-index:5; font-size:10px; color:var(--primary);
+    cursor:pointer; background:#fff; padding:2px 8px; border-radius:4px; border:1px solid var(--border);
+}
+.chart-toggle:hover { background:var(--primary); color:#fff; }
+.loading-overlay {
+    position:absolute; top:0;left:0;right:0;bottom:0; background:rgba(255,255,255,0.85);
+    display:flex; align-items:center; justify-content:center; border-radius:10px;
+    font-size:13px; color:var(--primary); z-index:10;
+}
+.loading-overlay.hide { display:none; }
+.spinner { width:18px;height:18px; border:2px solid #ddd; border-top-color:var(--primary); border-radius:50%; animation:spin 0.6s linear infinite; margin-right:6px; }
+@keyframes spin { to{transform:rotate(360deg)} }
+/* ── 右侧 ── */
+.result-section { margin-bottom:12px; }
+.result-section .sec-label { font-size:10px; color:#636e72; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:5px; }
+.result-badge { display:inline-block; padding:3px 12px; border-radius:16px; font-size:13px; font-weight:700; color:#fff; }
+.badge-pos{background:var(--positive)}.badge-neg{background:var(--negative)}
+.stat-row { display:flex; justify-content:space-between; padding:4px 0; font-size:12px; border-bottom:1px dashed #f0f0f0; }
+.stat-label { color:#636e72; } .stat-value { font-weight:600; }
+.intv-summary { margin-top:8px; }
+.intv-summary .delta {
+    display:inline-block; padding:2px 8px; border-radius:4px; font-size:12px; font-weight:700;
+}
+.delta-up { background:#e8f8f5; color:#00b894; }
+.delta-down { background:#fde8e4; color:#e17055; }
+.delta-flip { background:#ffeaa7; color:#d63031; animation:pulse 0.5s; }
+@keyframes pulse { 0%,100%{transform:scale(1)} 50%{transform:scale(1.08)} }
+</style>
 </head>
 <body>
-    <div class="header">
-        <h1>BiLSTM Logit Lens - 可解释性可视化系统</h1>
-        <p>可视化分析模型逐词推理过程 | 决策定型点检测 | 因果干预实验</p>
+
+<div class="header">
+    <span>🧠 BiLSTM + Logit Lens · 情感分类可解释性研究</span>
+    <span><span class="badge" id="modelStatus">模型就绪</span> <span class="sub">答辩演示系统 v3</span></span>
+</div>
+
+<div class="container">
+    <!-- ═══ 左栏：输入控制 ═══ -->
+    <div class="panel panel-left">
+        <div class="panel-title">📝 输入控制</div>
+        <textarea id="inputText" placeholder="输入英文影评...">This movie was absolutely wonderful! The acting was superb and the story kept me engaged from start to finish.</textarea>
+        <div class="section-label">预设例句</div>
+        <div id="presetList">加载中...</div>
+        <button class="btn btn-analyze" id="btnAnalyze" onclick="runAnalysis()">🔍 分析 (Logit Lens)</button>
+        <button class="btn btn-compare" onclick="addComparison()">📊 添加到对比区</button>
+
+        <div class="section-label" style="margin-top:14px;">因果干预实验</div>
+        <div class="intv-row">
+            <span>时间步:</span><input id="intvSteps" type="text" value="5,6,7" placeholder="如 5,6,7">
+            <span>模式:</span><select id="intvMode"><option value="ablate">消融</option><option value="amplify">增强</option></select>
+        </div>
+        <div class="intv-row">
+            <span>强度:</span><input id="intvStrength" type="text" value="0.0">
+            <button class="btn-intv" onclick="runIntervention()">⚡ 执行干预</button>
+        </div>
+        <div class="section-label" style="margin-top:10px;">全局位置扫描</div>
+        <div class="intv-row">
+            <span>逐词消融:</span><button class="btn-scan" onclick="runPositionScan()">扫描全部位置</button>
+        </div>
+        <div class="status-msg" id="statusMsg"></div>
     </div>
 
-    <div class="main-container">
-        <!-- ========== 左侧：输入控制区 ========== -->
-        <div class="left-panel panel">
-            <div class="panel-header">输入控制区</div>
-            <div class="panel-body">
-                <!-- 文本输入 -->
-                <div style="margin-bottom:12px">
-                    <label style="font-size:12px;color:#666;margin-bottom:4px;display:block">输入影评文本：</label>
-                    <textarea id="input-text" placeholder="请输入英文影评文本..."></textarea>
-                </div>
-
-                <!-- 操作按钮 -->
-                <div style="margin-bottom:16px">
-                    <button class="btn btn-primary" id="btn-analyze" onclick="runAnalysis()">开始分析</button>
-                </div>
-
-                <!-- 预设例句 -->
-                <div style="margin-bottom:16px">
-                    <div style="font-size:12px;color:#666;margin-bottom:6px">预设例句：</div>
-                    <div id="preset-buttons" style="display:flex;flex-wrap:wrap;gap:4px">
-                        <span style="font-size:12px;color:#999">加载中...</span>
-                    </div>
-                </div>
-
-                <!-- 干预控制面板 -->
-                <div style="border-top:1px solid #eee;padding-top:12px">
-                    <div style="font-weight:600;font-size:13px;margin-bottom:10px">因果干预控制</div>
-                    <div class="intervention-row">
-                        <label>干预类型</label>
-                        <select id="intervention-type" style="width:100%">
-                            <option value="ablation">维度消融 (Ablation)</option>
-                            <option value="enhance">定向增强 (Enhance)</option>
-                        </select>
-                    </div>
-                    <div class="intervention-row">
-                        <label>目标维度</label>
-                        <input type="text" id="intervention-dims" value="0,1,2" placeholder="如: 0,1,2">
-                    </div>
-                    <div class="intervention-row">
-                        <label>时间步</label>
-                        <input type="text" id="intervention-steps" placeholder="留空=全部时间步">
-                    </div>
-                    <div class="intervention-row">
-                        <label>增强强度</label>
-                        <input type="text" id="intervention-strength" value="1.5" placeholder=">1放大, <1缩小">
-                    </div>
-                    <button class="btn btn-primary" id="btn-intervene" onclick="runIntervention()" style="margin-top:8px">执行干预</button>
-                </div>
-
-                <!-- 状态提示 -->
-                <div id="status-area"></div>
-            </div>
+    <!-- ═══ 中栏：可视化 ═══ -->
+    <div class="panel panel-mid" style="position:relative;">
+        <div class="panel-title">
+            📈 推理轨迹可视化
+            <span style="margin-left:auto;font-size:10px;color:var(--accent);cursor:pointer;font-weight:400;"
+                  onclick="resetAllViews()" title="一键恢复所有图表为展开状态">🔄 重置视图</span>
         </div>
-
-        <!-- ========== 中间：核心可视化区 ========== -->
-        <div class="center-panel panel">
-            <div class="panel-header">逐词置信度时序分析</div>
-            <div class="panel-body">
-                <div id="chart-container">
-                    <div class="loading" id="chart-loading" style="display:none">分析中，请稍候...</div>
-                    <div id="chart-empty" style="display:flex;align-items:center;justify-content:center;height:100%;color:#bbb;font-size:14px">
-                        请输入文本并点击"开始分析"
-                    </div>
-                </div>
-                <div id="token-bar" class="token-bar" style="display:none"></div>
+        <div class="chart-row">
+            <!-- 主图：Logit Lens 原始推理轨迹（仅分析按钮更新） -->
+            <div class="chart-box" id="chartBox1">
+                <span class="chart-toggle" onclick="toggleChart('chartBox1')">折叠</span>
+                <div class="chart-inner" id="chartMain" style="width:100%;height:100%;"></div>
+                <div class="loading-overlay hide" id="loading1"><div class="spinner"></div>分析中...</div>
             </div>
-        </div>
-
-        <!-- ========== 右侧：结果数据区 ========== -->
-        <div class="right-panel panel">
-            <div class="panel-header">分析结果</div>
-            <div class="panel-body" id="result-panel">
-                <div style="color:#bbb;font-size:13px;text-align:center;padding:40px 0">
-                    等待分析结果...
-                </div>
+            <!-- 对比图：干预前后双线对比（仅干预按钮更新） -->
+            <div class="chart-box collapsed" id="chartBox2">
+                <span class="chart-toggle" onclick="toggleChart('chartBox2')">展开对比</span>
+                <div class="chart-inner" id="chartCompare" style="width:100%;height:100%;"></div>
+                <div class="loading-overlay hide" id="loading2"><div class="spinner"></div>干预中...</div>
+            </div>
+            <!-- 消融扫描柱状图（仅扫描按钮更新） -->
+            <div class="chart-box collapsed" id="chartBox3">
+                <span class="chart-toggle" onclick="toggleChart('chartBox3')">展开扫描</span>
+                <div class="chart-inner" id="chartScan" style="width:100%;height:100%;"></div>
+                <div class="loading-overlay hide" id="loading3"><div class="spinner"></div>扫描中...</div>
             </div>
         </div>
     </div>
 
-    <script>
-        // ==================== 全局状态 ====================
-        let myChart = null;
-        let currentAnalysisData = null;
+    <!-- ═══ 右栏：结果数据 ═══ -->
+    <div class="panel panel-right">
+        <div class="panel-title">📋 分析结果</div>
+        <div class="result-section">
+            <div class="sec-label">最终预测</div>
+            <span class="result-badge" id="finalBadge" style="background:#b0bec5;">—</span>
+            <div style="margin-top:4px;font-size:11px;color:#636e72;" id="finalProbText">等待分析...</div>
+        </div>
+        <div class="result-section">
+            <div class="sec-label">决策定型点</div>
+            <div class="stat-row"><span class="stat-label">定型位置</span><span class="stat-value" id="statDecision">—</span></div>
+            <div class="stat-row"><span class="stat-label">定型词汇</span><span class="stat-value" id="statDecWord">—</span></div>
+            <div class="stat-row"><span class="stat-label">最早判断步</span><span class="stat-value" id="statFirstBias">—</span></div>
+            <div class="stat-row"><span class="stat-label">总词数</span><span class="stat-value" id="statTotalTokens">—</span></div>
+        </div>
+        <div class="result-section">
+            <div class="sec-label">干预对比结果</div>
+            <div class="intv-summary" id="intvResult">
+                <span style="color:#b0bec5;font-size:11px;">尚未执行干预实验</span>
+            </div>
+        </div>
+        <div class="result-section">
+            <div class="sec-label">对比记录 (<span id="compareCount">0</span>)</div>
+            <div id="compareList" style="font-size:10px;color:#636e72;max-height:120px;overflow-y:auto;">
+                点击"添加到对比区"保存当前分析
+            </div>
+            <button class="btn btn-compare" onclick="clearComparisons()" style="font-size:10px;margin-top:4px;">清空记录</button>
+        </div>
+    </div>
+</div>
 
-        // ==================== 初始化 ====================
-        document.addEventListener('DOMContentLoaded', function() {
-            initChart();
-            loadPresets();
+<script>
+// ============================================================
+// 全局状态（严格分离，三大功能互不污染）
+// ============================================================
+var chartMain = null;        // 主图实例（仅分析按钮使用）
+var chartCompare = null;     // 对比图实例（仅干预按钮使用）
+var chartScan = null;        // 扫描图实例（仅扫描按钮使用）
+
+var currentAnalysis = null;  // 最近一次分析结果（基础原生推理数据）
+var compareStore = [];       // 对比记录
+
+// 防重复点击标志
+var isAnalyzing = false;
+var isIntervening = false;
+var isScanning = false;
+
+// 图表渲染防抖定时器
+var resizeTimer = null;
+
+// ============================================================
+// 图表初始化
+// ============================================================
+function initAllCharts() {
+    initOneChart('chartMain', function(c) { chartMain = c; });
+    initOneChart('chartCompare', function(c) { chartCompare = c; });
+    initOneChart('chartScan', function(c) { chartScan = c; });
+}
+
+function initOneChart(domId, setter) {
+    var dom = document.getElementById(domId);
+    if (!dom) return;
+    try {
+        var c = echarts.init(dom);
+        setter(c);
+        c.setOption({
+            title: { text: '等待数据...', left: 'center', top: '40%', textStyle: { fontSize: 13, color: '#bbb' } },
+            xAxis: { type: 'category', data: [] },
+            yAxis: { type: 'value', min: 0, max: 1 },
+            series: []
         });
+    } catch(e) { console.warn(domId + ' init failed:', e.message); }
+}
 
-        // 窗口大小改变时重绘图表
-        window.addEventListener('resize', function() {
-            if (myChart) myChart.resize();
-        });
+// 折叠状态跟踪 + 防抖
+var toggleTimers = {};
 
-        /** 初始化ECharts图表 */
-        function initChart() {
-            const container = document.getElementById('chart-container');
-            myChart = echarts.init(container);
-        }
+function toggleChart(boxId) {
+    // 防抖：300ms 内同一图表的重复点击忽略
+    var now = Date.now();
+    if (toggleTimers[boxId] && now - toggleTimers[boxId] < 300) return;
+    toggleTimers[boxId] = now;
 
-        /** 加载预设例句 */
-        async function loadPresets() {
-            try {
-                const resp = await fetch('/api/presets');
-                const json = await resp.json();
-                if (json.success) {
-                    renderPresets(json.data);
+    var box = document.getElementById(boxId);
+    if (!box) return;
+    var toggle = box.querySelector('.chart-toggle');
+    if (!toggle) return;
+    var isCollapsed = box.classList.contains('collapsed');
+
+    if (isCollapsed) {
+        // ── 展开 ──
+        box.classList.remove('collapsed');
+        toggle.textContent = '折叠';
+
+        // ★ 关键：等 CSS transition 完成 + 布局稳定后再 resize
+        // visibility 恢复后 ECharts canvas 已回到正常尺寸
+        setTimeout(function() {
+            requestAnimationFrame(function() {
+                var chart = getChartByBox(boxId);
+                if (chart) {
+                    chart.resize();
                 }
-            } catch (e) {
-                console.error('加载预设例句失败:', e);
-                document.getElementById('preset-buttons').innerHTML = '<span style="font-size:12px;color:#ff4d4f">加载失败</span>';
-            }
-        }
+            });
+        }, 300);  // 匹配 CSS transition 时长
+    } else {
+        // ── 折叠 ──
+        box.classList.add('collapsed');
+        if (boxId === 'chartBox2') toggle.textContent = '展开对比';
+        else if (boxId === 'chartBox3') toggle.textContent = '展开扫描';
+        else toggle.textContent = '展开';
+    }
+}
 
-        /** 渲染预设例句按钮 */
-        function renderPresets(presets) {
-            const container = document.getElementById('preset-buttons');
-            container.innerHTML = '';
-            presets.forEach(p => {
-                const btn = document.createElement('button');
-                btn.className = 'btn btn-preset';
-                btn.textContent = p.label;
-                btn.title = p.text;
-                btn.onclick = function() {
-                    document.getElementById('input-text').value = p.text;
-                    runAnalysis();
-                };
-                container.appendChild(btn);
+function getChartByBox(boxId) {
+    if (boxId === 'chartBox1') return chartMain;
+    if (boxId === 'chartBox2') return chartCompare;
+    if (boxId === 'chartBox3') return chartScan;
+    return null;
+}
+
+// ★ 一键重置所有视图
+function resetAllViews() {
+    ['chartBox1', 'chartBox2', 'chartBox3'].forEach(function(boxId, i) {
+        var box = document.getElementById(boxId);
+        if (!box) return;
+        if (box.classList.contains('collapsed')) {
+            box.classList.remove('collapsed');
+            box.querySelector('.chart-toggle').textContent = '折叠';
+            setTimeout(function() {
+                requestAnimationFrame(function() {
+                    var chart = getChartByBox(boxId);
+                    if (chart) chart.resize();
+                });
+            }, 300 * (i + 1));  // 错开避免同时 resize
+        }
+    });
+    showStatus('视图已重置 ✓', 'success');
+}
+
+// ============================================================
+// 功能一：分析按钮 —— 纯原生推理，仅更新主图（稳定性强化）
+// ============================================================
+function runAnalysis() {
+    // ★ 防重复点击
+    if (isAnalyzing) { showStatus('分析进行中，请稍候...', ''); return; }
+
+    var text = document.getElementById('inputText').value.trim();
+    if (!text) { showStatus('请输入文本', 'error'); return; }
+
+    // ★ 强制清空所有干预相关数据与视图
+    clearInterventionView();
+
+    isAnalyzing = true;
+    setLoading(true, 'loading1');
+    showStatus('分析中...', '');
+
+    fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: text })
+    })
+    .then(function(r) {
+        if (!r.ok) {
+            // HTTP 状态码异常
+            return r.json().then(function(d) {
+                throw new Error(d.error || ('服务器错误 HTTP ' + r.status));
             });
         }
-
-        // ==================== 核心分析 ====================
-
-        /** 运行Logit Lens分析 */
-        async function runAnalysis() {
-            const text = document.getElementById('input-text').value.trim();
-            if (!text) {
-                showStatus('请输入文本', 'error');
-                return;
-            }
-
-            const btn = document.getElementById('btn-analyze');
-            btn.disabled = true;
-            btn.textContent = '分析中...';
-            showChartLoading(true);
-
-            try {
-                const resp = await fetch('/api/analyze', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({text: text})
-                });
-                const json = await resp.json();
-
-                if (json.success) {
-                    currentAnalysisData = json;
-                    updateChart(json.line_chart);
-                    updateTokenBar(json.data.tokens, json.line_chart);
-                    updateResultPanel(json.data);
-                    hideStatus();
-                } else {
-                    showStatus(json.error || '分析失败', 'error');
-                }
-            } catch (e) {
-                showStatus('网络请求失败: ' + e.message, 'error');
-            } finally {
-                btn.disabled = false;
-                btn.textContent = '开始分析';
-                showChartLoading(false);
-            }
+        return r.json();
+    })
+    .then(function(data) {
+        if (data.error) {
+            // 业务错误 —— 不清除原有数据
+            showStatus(data.error, 'error');
+            isAnalyzing = false;
+            setLoading(false, 'loading1');
+            return;
         }
 
-        /** 更新折线图 */
-        function updateChart(lineChartData) {
-            document.getElementById('chart-empty').style.display = 'none';
-            document.getElementById('token-bar').style.display = 'flex';
+        // ★ 数据完整性校验：渲染前确保关键字段有效
+        if (!data.tokens || !data.step_probs || !Array.isArray(data.tokens) || data.tokens.length === 0) {
+            showStatus('返回数据异常，请重试', 'error');
+            isAnalyzing = false;
+            setLoading(false, 'loading1');
+            return;
+        }
 
-            const points = lineChartData.data_points;
-            const steps = points.map(p => p.step);
-            const probs = points.map(p => p.positive_prob);
-            const tokens = points.map(p => p.token);
+        // 保存为当前分析结果
+        currentAnalysis = data;
 
-            const option = {
-                tooltip: {
-                    trigger: 'axis',
-                    formatter: function(params) {
-                        const idx = params[0].dataIndex;
-                        const token = tokens[idx];
-                        const prob = probs[idx];
-                        return `位置 ${idx + 1}: "<b>${token}</b>"<br/>正面概率: <b>${(prob * 100).toFixed(1)}%</b>`;
-                    }
-                },
-                grid: {left: 60, right: 30, top: 40, bottom: 50},
-                xAxis: {
-                    type: 'category',
-                    data: steps,
-                    name: '时间步 (Token Position)',
-                    nameLocation: 'center',
-                    nameGap: 30,
-                    axisLabel: {fontSize: 10}
-                },
-                yAxis: {
-                    type: 'value',
-                    name: '正面概率',
-                    min: 0,
-                    max: 1,
-                    axisLabel: {
-                        formatter: function(v) { return (v * 100).toFixed(0) + '%'; }
-                    }
-                },
-                series: [
-                    {
-                        name: '正面概率',
-                        type: 'line',
-                        data: probs,
-                        smooth: false,
-                        symbol: 'circle',
-                        symbolSize: 5,
-                        lineStyle: {color: '#1890ff', width: 2},
-                        itemStyle: {color: '#1890ff'},
-                        areaStyle: {
-                            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-                                {offset: 0, color: 'rgba(24,144,255,0.25)'},
-                                {offset: 1, color: 'rgba(24,144,255,0.02)'}
-                            ])
-                        },
-                        markLine: {
-                            silent: true,
-                            data: [
-                                {yAxis: 0.5, lineStyle: {color: '#bbb', type: 'dashed'}, label: {formatter: '边界 50%'}}
-                            ]
+        // 更新右侧面板
+        updateAnalysisUI(data);
+
+        // ★ 安全渲染主图（含实例恢复）
+        safeDrawMainChart(data.tokens, data.step_probs, data.decision_point);
+
+        var oovInfo = data.oov_count > 0 ? ' | OOV: ' + data.oov_count + '词' : '';
+        showStatus('分析完成 ✓ ' + data.total_tokens + '词' + oovInfo, 'success');
+
+        isAnalyzing = false;
+        setLoading(false, 'loading1');
+    })
+    .catch(function(e) {
+        showStatus('请求失败: ' + (e.message || '网络异常'), 'error');
+        isAnalyzing = false;
+        setLoading(false, 'loading1');
+    });
+}
+
+// ★ 安全渲染：ECharts 实例异常时自动销毁重建
+function safeDrawMainChart(tokens, probs, decisionPoint) {
+    try {
+        drawMainChart(tokens, probs, decisionPoint, 'Logit Lens 推理轨迹');
+    } catch (e) {
+        console.warn('主图渲染失败，尝试重建实例:', e.message);
+        // 销毁旧实例重新初始化
+        if (chartMain) {
+            try { chartMain.dispose(); } catch (d) {}
+            chartMain = null;
+        }
+        var dom = document.getElementById('chartMain');
+        if (dom) {
+            chartMain = echarts.init(dom);
+            drawMainChart(tokens, probs, decisionPoint, 'Logit Lens 推理轨迹');
+        }
+    }
+}
+
+function clearInterventionView() {
+    // 清空干预结果面板
+    document.getElementById('intvResult').innerHTML =
+        '<span style="color:#b0bec5;font-size:11px;">尚未执行干预实验</span>';
+    // 折叠对比图（chartBox2），隐藏干预双线
+    var box2 = document.getElementById('chartBox2');
+    if (!box2.classList.contains('collapsed')) {
+        box2.classList.add('collapsed');
+        box2.querySelector('.chart-toggle').textContent = '展开对比';
+    }
+    // 清空对比图数据
+    if (chartCompare) {
+        chartCompare.setOption({
+            title: { text: '等待数据...', left: 'center', top: '40%', textStyle: { fontSize: 13, color: '#bbb' } },
+            xAxis: { type: 'category', data: [] },
+            yAxis: { type: 'value', min: 0, max: 1 },
+            series: []
+        });
+    }
+}
+
+function updateAnalysisUI(data) {
+    var badge = document.getElementById('finalBadge');
+    badge.textContent = data.final_label === 'positive' ? 'POSITIVE ✓' : 'NEGATIVE ✗';
+    badge.className = 'result-badge ' + (data.final_label === 'positive' ? 'badge-pos' : 'badge-neg');
+    document.getElementById('finalProbText').textContent =
+        '置信度: ' + (data.final_prob * 100).toFixed(1) + '%  |  logits: ' + data.final_logits;
+    document.getElementById('statDecision').textContent =
+        data.decision_point != null ? '第 ' + data.decision_point + ' 步' : '未检测到';
+    document.getElementById('statDecWord').textContent = data.decision_word || '—';
+
+    var firstBias = '—';
+    for (var i = 0; i < data.step_probs.length; i++) {
+        if (data.step_probs[i] > 0.65 || data.step_probs[i] < 0.35) {
+            firstBias = '第 ' + i + ' 步 (' + data.tokens[i] + ')';
+            break;
+        }
+    }
+    document.getElementById('statFirstBias').textContent = firstBias;
+    document.getElementById('statTotalTokens').textContent = data.tokens.length + ' 词';
+}
+
+// ============================================================
+// 主图绘制：单条 Logit Lens 轨迹 + 决策点标注
+// ============================================================
+function drawMainChart(tokens, probs, decisionPoint, title) {
+    if (!chartMain) return;
+    title = title || 'Logit Lens 推理轨迹';
+
+    var colors = [];
+    for (var i = 0; i < probs.length; i++) {
+        colors.push(probs[i] >= 0.5 ? '#00b894' : '#e17055');
+    }
+    var markLines = [
+        { yAxis: 0.5, lineStyle: { color: '#999', type: 'dashed', width: 1 },
+          label: { formatter: '决策边界 0.5', fontSize: 10 } }
+    ];
+
+    var markPoints = [];
+    if (decisionPoint != null && decisionPoint < probs.length) {
+        markPoints.push({
+            name: '决策定型', coord: [decisionPoint, probs[decisionPoint]],
+            symbol: 'pin', symbolSize: 45, symbolOffset: [0, -10],
+            itemStyle: { color: '#d63031' },
+            label: { formatter: '决策点\n' + tokens[decisionPoint], fontSize: 10, fontWeight: 'bold' }
+        });
+    }
+
+    var option = {
+        title: { text: title, left: 'center', top: 6, textStyle: { fontSize: 13, fontWeight: 'bold' } },
+        tooltip: {
+            trigger: 'axis',
+            formatter: function(params) {
+                var p = params[0];
+                var label = p.value >= 0.5 ? 'POSITIVE' : 'NEGATIVE';
+                return '<b>' + p.name + '</b><br/>P(pos): <b>' + p.value.toFixed(4) + '</b><br/>倾向: ' + label;
+            }
+        },
+        xAxis: {
+            type: 'category', data: tokens,
+            axisLabel: { rotate: 45, fontSize: 9, interval: 0 },
+            axisTick: { alignWithLabel: true }
+        },
+        yAxis: {
+            type: 'value', min: 0, max: 1,
+            name: 'P(Positive)', nameTextStyle: { fontSize: 10 },
+            splitLine: { lineStyle: { color: '#f0f0f0' } }
+        },
+        grid: { top: 40, right: 30, bottom: tokens.length > 25 ? 100 : 60, left: 50 },
+        series: [{
+            name: 'P(positive)',
+            type: 'line',
+            data: probs.map(function(v, i) {
+                return { value: v, itemStyle: { color: colors[i] } };
+            }),
+            smooth: false, symbol: 'circle', symbolSize: 5,
+            lineStyle: { color: '#0984e3', width: 1.5 },
+            areaStyle: {
+                color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                    { offset: 0, color: 'rgba(0,184,148,0.25)' },
+                    { offset: 1, color: 'rgba(225,112,85,0.15)' }
+                ])
+            },
+            markLine: { silent: true, symbol: 'none', data: markLines },
+            markPoint: markPoints.length > 0 ? { data: markPoints } : undefined
+        }]
+    };
+    chartMain.setOption(option, true);
+    chartMain.resize();
+}
+
+// ============================================================
+// 功能二：干预按钮 —— 双线对比图（原始 vs 干预后）
+// ============================================================
+function runIntervention() {
+    if (isIntervening) { showStatus('干预进行中，请稍候...', ''); return; }
+
+    var text = document.getElementById('inputText').value.trim();
+    if (!text) { showStatus('请先输入文本', 'error'); return; }
+
+    var stepsStr = document.getElementById('intvSteps').value.trim();
+    var steps = stepsStr.split(',').map(function(s) { return parseInt(s.trim()); }).filter(function(n) { return !isNaN(n); });
+    if (steps.length === 0) { showStatus('请输入有效的时间步索引（如 5,6,7）', 'error'); return; }
+
+    // 检查时间步是否有效（不需要 currentAnalysis——后端也做校验）
+    if (currentAnalysis) {
+        var maxStep = currentAnalysis.tokens.length - 1;
+        for (var i = 0; i < steps.length; i++) {
+            if (steps[i] < 0 || steps[i] > maxStep) {
+                showStatus('时间步 ' + steps[i] + ' 超出范围 [0, ' + maxStep + ']', 'error');
+                return;
+            }
+        }
+    }
+
+    var mode = document.getElementById('intvMode').value;
+    var strength = parseFloat(document.getElementById('intvStrength').value) || 0.0;
+
+    isIntervening = true;
+    setLoading(true, 'loading2');
+    showStatus('执行干预中...', '');
+
+    fetch('/api/intervene', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: text, step_indices: steps, mode: mode, strength: strength })
+    })
+    .then(function(r) {
+        if (!r.ok) {
+            return r.json().then(function(d) {
+                throw new Error(d.error || ('服务器错误 HTTP ' + r.status));
+            });
+        }
+        return r.json();
+    })
+    .then(function(data) {
+        if (data.error) { showStatus(data.error, 'error'); isIntervening = false; setLoading(false, 'loading2'); return; }
+
+        // 数据校验
+        if (!data.original_step_probs || !data.intervened_step_probs || !data.tokens) {
+            showStatus('干预返回数据不完整，请重试', 'error');
+            isIntervening = false;
+            setLoading(false, 'loading2');
+            return;
+        }
+
+        renderInterventionResult(data, steps, mode);
+
+        var box2 = document.getElementById('chartBox2');
+        if (box2.classList.contains('collapsed')) toggleChart('chartBox2');
+
+        // 安全渲染对比图
+        try {
+            drawCompareChart([
+                { name: '原始轨迹 (Original)', tokens: data.tokens, probs: data.original_step_probs, color: '#0984e3' },
+                { name: '干预后轨迹 (Intervened ' + mode + ')', tokens: data.tokens, probs: data.intervened_step_probs, color: '#e17055' }
+            ], steps);
+        } catch (e) {
+            console.warn('对比图渲染失败:', e.message);
+            showStatus('对比图渲染异常，请重试', 'error');
+        }
+
+        showStatus('干预完成 ✓ 偏移: ' + (data.prob_shift > 0 ? '+' : '') + data.prob_shift.toFixed(4), 'success');
+        isIntervening = false;
+        setLoading(false, 'loading2');
+    })
+    .catch(function(e) {
+        showStatus('干预失败: ' + (e.message || '网络异常'), 'error');
+        isIntervening = false;
+        setLoading(false, 'loading2');
+    });
+}
+
+function renderInterventionResult(data, steps, mode) {
+    var origLabel = data.original_pred === 1 ? 'POSITIVE' : 'NEGATIVE';
+    var intvLabel = data.intervened_pred === 1 ? 'POSITIVE' : 'NEGATIVE';
+    var deltaClass = data.prob_shift > 0 ? 'delta-up' : 'delta-down';
+    if (data.flipped) deltaClass = 'delta-flip';
+
+    document.getElementById('intvResult').innerHTML =
+        '<table style="width:100%;font-size:11px;border-collapse:collapse;">' +
+        '<tr><td style="font-weight:600;">原始预测</td>' +
+        '<td style="color:' + (data.original_pred === 1 ? '#00b894' : '#e17055') + ';font-weight:600;">' +
+        origLabel + '</td>' +
+        '<td style="text-align:right;">P=' + data.original_prob.toFixed(4) + '</td></tr>' +
+        '<tr><td style="font-weight:600;">干预后</td>' +
+        '<td style="color:' + (data.intervened_pred === 1 ? '#00b894' : '#e17055') + ';font-weight:600;">' +
+        intvLabel + '</td>' +
+        '<td style="text-align:right;">P=' + data.intervened_prob.toFixed(4) + '</td></tr>' +
+        '<tr style="background:#f8f9fa;">' +
+        '<td style="font-weight:600;">偏移量</td>' +
+        '<td colspan="2"><span class="delta ' + deltaClass + '">' +
+        (data.prob_shift > 0 ? '+' : '') + data.prob_shift.toFixed(4) +
+        (data.flipped ? ' ⚠ 预测翻转!' : '') + '</span></td></tr>' +
+        '<tr><td colspan="3" style="font-size:9px;color:#636e72;">模式: ' + mode +
+        ' | 干预位: [' + steps.join(',') + ']' +
+        ' | 强度: ' + (mode === 'ablate' ? '置零' : '×' + (1.0 + (parseFloat(document.getElementById('intvStrength').value) || 0)).toFixed(1)) +
+        '</td></tr>' +
+        '</table>';
+}
+
+// ============================================================
+// 对比图绘制：双/多条折线 + 干预区域标注
+// ============================================================
+function drawCompareChart(seriesList, interveneSteps) {
+    if (!chartCompare) return;
+    interveneSteps = interveneSteps || [];
+
+    var allTokens = seriesList[0].tokens;
+    var colorPalette = ['#0984e3', '#e17055', '#6c5ce7', '#00b894', '#fdcb6e', '#fd79a8'];
+
+    var seriesData = [];
+    var legendData = [];
+    for (var s = 0; s < seriesList.length; s++) {
+        var sl = seriesList[s];
+        var data = [];
+        for (var i = 0; i < allTokens.length; i++) {
+            data.push(i < sl.probs.length ? sl.probs[i] : null);
+        }
+        legendData.push(sl.name);
+        seriesData.push({
+            name: sl.name,
+            type: 'line',
+            data: data,
+            smooth: false,
+            symbol: 'circle',
+            symbolSize: 4,
+            lineStyle: { color: sl.color || colorPalette[s % colorPalette.length], width: 2 },
+            itemStyle: { color: sl.color || colorPalette[s % colorPalette.length] }
+        });
+    }
+
+    // 标注干预区域（灰色竖条高亮）
+    var markAreas = [];
+    if (interveneSteps.length > 0) {
+        // 合并连续区间
+        var sorted = interveneSteps.slice().sort(function(a, b) { return a - b; });
+        var ranges = [];
+        var start = sorted[0], end = sorted[0];
+        for (var i = 1; i < sorted.length; i++) {
+            if (sorted[i] === end + 1) { end = sorted[i]; }
+            else { ranges.push([start, end]); start = sorted[i]; end = sorted[i]; }
+        }
+        ranges.push([start, end]);
+
+        for (var r = 0; r < ranges.length; r++) {
+            markAreas.push([
+                { xAxis: allTokens[ranges[r][0]], itemStyle: { color: 'rgba(255,0,0,0.08)' } },
+                { xAxis: allTokens[ranges[r][1]] }
+            ]);
+        }
+    }
+
+    var option = {
+        title: { text: '干预效果对比 — 原始 vs 干预后', left: 'center', top: 6, textStyle: { fontSize: 13, fontWeight: 'bold' } },
+        tooltip: { trigger: 'axis' },
+        legend: { top: 28, textStyle: { fontSize: 10 }, data: legendData },
+        xAxis: {
+            type: 'category', data: allTokens,
+            axisLabel: { rotate: 45, fontSize: 9, interval: 0 }
+        },
+        yAxis: {
+            type: 'value', min: 0, max: 1,
+            name: 'P(Positive)', nameTextStyle: { fontSize: 10 },
+            splitLine: { lineStyle: { color: '#f0f0f0' } }
+        },
+        grid: { top: 60, right: 30, bottom: allTokens.length > 25 ? 100 : 60, left: 50 },
+        series: seriesData.map(function(sd, idx) {
+            if (idx === 0 && markAreas.length > 0) {
+                sd.markArea = { silent: true, data: markAreas };
+            }
+            return sd;
+        })
+    };
+    chartCompare.setOption(option, true);
+    chartCompare.resize();
+}
+
+// ============================================================
+// 功能三：全局位置扫描 —— 仅调用 /api/scan_all_step，仅更新柱状图
+// ============================================================
+function runPositionScan() {
+    if (isScanning) { showStatus('扫描进行中，请稍候...', ''); return; }
+
+    var text = document.getElementById('inputText').value.trim();
+    if (!text) { showStatus('请输入文本', 'error'); return; }
+
+    isScanning = true;
+    setLoading(true, 'loading3');
+    showStatus('正在扫描全部位置（逐词消融）...', '');
+
+    fetch('/api/scan_all_step', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: text })
+    })
+    .then(function(r) {
+        if (!r.ok) {
+            return r.json().then(function(d) {
+                throw new Error(d.error || ('服务器错误 HTTP ' + r.status));
+            });
+        }
+        return r.json();
+    })
+    .then(function(data) {
+        if (data.error) { showStatus(data.error, 'error'); isScanning = false; setLoading(false, 'loading3'); return; }
+
+        if (!data.scan_results || !Array.isArray(data.scan_results) || data.scan_results.length === 0) {
+            showStatus('扫描结果为空，请重试', 'error');
+            isScanning = false;
+            setLoading(false, 'loading3');
+            return;
+        }
+
+        // ★ 仅更新柱状图(chartScan)，不动主图和对比图
+        try {
+            drawScanChart(data.tokens, data.scan_results);
+        } catch (e) {
+            console.warn('扫描图渲染失败:', e.message);
+        }
+
+        var box3 = document.getElementById('chartBox3');
+        if (box3.classList.contains('collapsed')) toggleChart('chartBox3');
+
+        showStatus('扫描完成 ✓ 共 ' + data.scan_results.length + ' 个有效位置', 'success');
+        isScanning = false;
+        setLoading(false, 'loading3');
+    })
+    .catch(function(e) {
+        showStatus('扫描失败: ' + (e.message || '网络异常'), 'error');
+        isScanning = false;
+        setLoading(false, 'loading3');
+    });
+}
+
+// ============================================================
+// 扫描柱状图：每位置消融后的概率偏移 ΔP
+// ============================================================
+function drawScanChart(tokens, scanResults) {
+    if (!chartScan) return;
+
+    var positions = [];
+    var shifts = [];
+    var origProbs = [];
+    var ablatedProbs = [];
+
+    for (var i = 0; i < scanResults.length; i++) {
+        var r = scanResults[i];
+        // 使用 token 名作为 x 轴标签
+        var label = r.token;
+        // 去重处理：同名 token 加位置后缀
+        var cnt = 0;
+        for (var j = 0; j < i; j++) {
+            if (scanResults[j].token === r.token) cnt++;
+        }
+        if (cnt > 0) label = r.token + '[' + r.position + ']';
+        positions.push(label);
+
+        shifts.push(r.prob_shift);
+        origProbs.push(r.original_prob);
+        ablatedProbs.push(r.intervened_prob);
+    }
+
+    var option = {
+        title: { text: '逐位消融 — 概率偏移量 ΔP', left: 'center', top: 6, textStyle: { fontSize: 13, fontWeight: 'bold' } },
+        tooltip: {
+            trigger: 'axis',
+            formatter: function(params) {
+                var i = params[0].dataIndex;
+                var s = '<b>' + positions[i] + '</b> (位置#' + scanResults[i].position + ')<br/>';
+                s += '原始 P: ' + origProbs[i].toFixed(4) + '<br/>';
+                s += '消融后 P: ' + ablatedProbs[i].toFixed(4) + '<br/>';
+                s += '偏移 ΔP: <b>' + (shifts[i] > 0 ? '+' : '') + shifts[i].toFixed(4) + '</b>';
+                return s;
+            }
+        },
+        xAxis: {
+            type: 'category', data: positions,
+            axisLabel: { rotate: 45, fontSize: 9, interval: 0 }
+        },
+        yAxis: {
+            type: 'value',
+            name: 'ΔP (消融概率偏移)',
+            nameTextStyle: { fontSize: 10 },
+            splitLine: { lineStyle: { color: '#f0f0f0' } }
+        },
+        grid: { top: 40, right: 30, bottom: positions.length > 25 ? 100 : 60, left: 65 },
+        series: [
+            {
+                name: 'ΔP',
+                type: 'bar',
+                data: shifts.map(function(v) {
+                    return {
+                        value: v,
+                        itemStyle: {
+                            color: v > 0 ? '#00b894' : v < 0 ? '#e17055' : '#b0bec5',
+                            borderRadius: [4, 4, 0, 0]
                         }
-                    }
-                ]
-            };
-
-            // 标注决策定型点
-            if (lineChartData.decision_step >= 0) {
-                const ds = lineChartData.decision_step;
-                option.series[0].markPoint = {
-                    data: [{
-                        coord: [ds + 1, probs[ds]],
-                        value: '决策点',
-                        symbol: 'pin',
-                        symbolSize: 40,
-                        itemStyle: {color: '#ff4d4f'},
-                        label: {formatter: `决策定型\n步骤${ds + 1}`}
-                    }]
-                };
-                option.series[0].markLine.data.push({
-                    xAxis: ds + 1,
-                    lineStyle: {color: '#ff4d4f', type: 'dashed', width: 1.5},
-                    label: {formatter: `步骤${ds + 1}`, color: '#ff4d4f'}
-                });
-            }
-
-            myChart.setOption(option, true);
-        }
-
-        /** 更新token条形指示器 */
-        function updateTokenBar(tokens, lineChartData) {
-            const container = document.getElementById('token-bar');
-            container.innerHTML = '';
-
-            const maxDisplay = 30;
-            const displayTokens = tokens.slice(0, maxDisplay);
-            const points = lineChartData.data_points;
-
-            displayTokens.forEach(function(token, i) {
-                const badge = document.createElement('span');
-                badge.className = 'token-badge';
-                badge.textContent = (i + 1) + '. ' + token;
-                badge.title = '正面概率: ' + (points[i] ? (points[i].positive_prob * 100).toFixed(1) + '%' : 'N/A');
-
-                // 高亮决策点
-                if (lineChartData.decision_step === i) {
-                    badge.classList.add('active');
-                }
-
-                // 点击高亮对应图表数据点
-                badge.onclick = function() {
-                    document.querySelectorAll('.token-badge').forEach(b => b.classList.remove('active'));
-                    badge.classList.add('active');
-                    if (myChart) {
-                        myChart.dispatchAction({type: 'showTip', seriesIndex: 0, dataIndex: i});
-                    }
-                };
-
-                container.appendChild(badge);
-            });
-
-            if (tokens.length > maxDisplay) {
-                const more = document.createElement('span');
-                more.className = 'token-badge';
-                more.textContent = '... 共' + tokens.length + '个词';
-                container.appendChild(more);
-            }
-        }
-
-        /** 更新右侧结果面板 */
-        function updateResultPanel(data) {
-            const panel = document.getElementById('result-panel');
-            const fp = data.final_prediction;
-            const dp = data.decision_point;
-            const st = data.statistics;
-
-            let html = '';
-
-            // 最终预测
-            html += '<div class="result-section">';
-            html += '<div class="result-label">最终预测</div>';
-            const clsName = fp.class === 'positive' ? '正面 (Positive)' : '负面 (Negative)';
-            const clsColor = fp.class === 'positive' ? 'positive' : 'negative';
-            html += `<div class="result-value ${clsColor}">${clsName}</div>`;
-            html += `<div class="info-row">正面概率: ${(fp.positive_prob * 100).toFixed(2)}%</div>`;
-            html += `<div class="info-row">负面概率: ${(fp.negative_prob * 100).toFixed(2)}%</div>`;
-            html += '</div>';
-
-            // 决策定型点
-            html += '<div class="result-section">';
-            html += '<div class="result-label">决策定型点</div>';
-            if (dp.step >= 0) {
-                html += `<div class="stat-item"><span class="stat-label">位置</span><span class="stat-value">第 ${dp.step + 1} 步</span></div>`;
-                html += `<div class="stat-item"><span class="stat-label">类型</span><span class="stat-value">${dp.type === 'positive' ? '正向决策' : '负向决策'}</span></div>`;
-                html += `<div class="stat-item"><span class="stat-label">置信度</span><span class="stat-value">${(dp.confidence * 100).toFixed(1)}%</span></div>`;
-            } else {
-                html += '<div class="info-row">未检测到明确决策点</div>';
-            }
-            html += '</div>';
-
-            // 统计信息
-            html += '<div class="result-section">';
-            html += '<div class="result-label">时序统计</div>';
-            html += `<div class="stat-item"><span class="stat-label">最高正面概率</span><span class="stat-value">${(st.max_prob * 100).toFixed(1)}%</span></div>`;
-            html += `<div class="stat-item"><span class="stat-label">最低正面概率</span><span class="stat-value">${(st.min_prob * 100).toFixed(1)}%</span></div>`;
-            html += `<div class="stat-item"><span class="stat-label">最终时刻概率</span><span class="stat-value">${(st.final_prob * 100).toFixed(1)}%</span></div>`;
-            html += `<div class="stat-item"><span class="stat-label">概率波动范围</span><span class="stat-value">${(st.prob_range * 100).toFixed(1)}%</span></div>`;
-            html += '</div>';
-
-            // 实际长度
-            html += `<div class="info-row" style="margin-top:8px">文本长度: ${data.actual_length} 个词</div>`;
-
-            panel.innerHTML = html;
-        }
-
-        // ==================== 因果干预 ====================
-
-        /** 运行因果干预实验 */
-        async function runIntervention() {
-            const text = document.getElementById('input-text').value.trim();
-            if (!text) {
-                showStatus('请先输入文本', 'error');
-                return;
-            }
-
-            const btn = document.getElementById('btn-intervene');
-            btn.disabled = true;
-            btn.textContent = '干预中...';
-
-            try {
-                const interventionType = document.getElementById('intervention-type').value;
-                const dimsStr = document.getElementById('intervention-dims').value.trim();
-                const stepsStr = document.getElementById('intervention-steps').value.trim();
-                const strength = document.getElementById('intervention-strength').value.trim();
-
-                const body = {
-                    text: text,
-                    intervention_type: interventionType,
-                    dim_indices: dimsStr.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n)),
-                };
-
-                if (stepsStr) {
-                    body.timesteps = stepsStr.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
-                }
-                if (interventionType === 'enhance' && strength) {
-                    body.strength = parseFloat(strength) || 1.5;
-                }
-
-                const resp = await fetch('/api/intervene', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify(body)
-                });
-                const json = await resp.json();
-
-                if (json.success) {
-                    updateInterventionChart(json.data);
-                    updateInterventionResult(json.data);
-                    hideStatus();
-                } else {
-                    showStatus(json.error || '干预失败', 'error');
-                }
-            } catch (e) {
-                showStatus('网络请求失败: ' + e.message, 'error');
-            } finally {
-                btn.disabled = false;
-                btn.textContent = '执行干预';
-            }
-        }
-
-        /** 更新干预对比图 */
-        function updateInterventionChart(data) {
-            document.getElementById('chart-empty').style.display = 'none';
-
-            const steps = data.original.timestep_pos_probs.map(function(_, i) { return i + 1; });
-            const originalProbs = data.original.timestep_pos_probs;
-            const intervenedProbs = data.intervened.timestep_pos_probs;
-
-            const option = {
-                tooltip: {trigger: 'axis'},
-                grid: {left: 60, right: 30, top: 40, bottom: 50},
-                legend: {data: ['原始', '干预后'], top: 10},
-                xAxis: {
-                    type: 'category',
-                    data: steps,
-                    name: '时间步',
-                    axisLabel: {fontSize: 10}
+                    };
+                }),
+                markLine: {
+                    silent: true, symbol: 'none',
+                    data: [
+                        { yAxis: 0, lineStyle: { color: '#999', type: 'dashed', width: 1 },
+                          label: { formatter: '零偏移', fontSize: 9 } }
+                    ]
                 },
-                yAxis: {
-                    type: 'value',
-                    name: '正面概率',
-                    min: 0, max: 1,
-                    axisLabel: {formatter: function(v) { return (v * 100).toFixed(0) + '%'; }}
-                },
-                series: [
-                    {
-                        name: '原始',
-                        type: 'line',
-                        data: originalProbs,
-                        smooth: false,
-                        symbol: 'circle', symbolSize: 4,
-                        lineStyle: {color: '#1890ff', width: 2},
-                        itemStyle: {color: '#1890ff'}
-                    },
-                    {
-                        name: '干预后',
-                        type: 'line',
-                        data: intervenedProbs,
-                        smooth: false,
-                        symbol: 'diamond', symbolSize: 4,
-                        lineStyle: {color: '#ff4d4f', width: 2, type: 'dashed'},
-                        itemStyle: {color: '#ff4d4f'}
-                    }
-                ]
-            };
-
-            myChart.setOption(option, true);
-        }
-
-        /** 更新右侧干预结果 */
-        function updateInterventionResult(data) {
-            const panel = document.getElementById('result-panel');
-
-            let html = '<div class="result-section">';
-            html += '<div class="result-label">干预实验对比</div>';
-            html += `<div class="info-row">干预类型: <b>${data.intervention.type === 'ablation' ? '维度消融' : '定向增强'}</b></div>`;
-            html += `<div class="info-row">目标维度: ${data.intervention.dim_indices.join(', ')}</div>`;
-            if (data.intervention.strength) {
-                html += `<div class="info-row">增强强度: ${data.intervention.strength}</div>`;
+                emphasis: {
+                    itemStyle: { shadowBlur: 10, shadowColor: 'rgba(0,0,0,0.2)' }
+                }
             }
-            html += '</div>';
+        ]
+    };
+    chartScan.setOption(option, true);
+    chartScan.resize();
+}
 
-            // 原始预测
-            html += '<div class="result-section">';
-            html += '<div class="result-label" style="color:#1890ff">原始预测</div>';
-            html += `<div class="stat-item"><span class="stat-label">类别</span><span class="stat-value" style="color:#1890ff">${data.original.prediction}</span></div>`;
-            html += `<div class="stat-item"><span class="stat-label">正面概率</span><span class="stat-value">${(data.original.positive_prob * 100).toFixed(1)}%</span></div>`;
-            html += '</div>';
-
-            // 干预后预测
-            html += '<div class="result-section">';
-            html += '<div class="result-label" style="color:#ff4d4f">干预后预测</div>';
-            html += `<div class="stat-item"><span class="stat-label">类别</span><span class="stat-value" style="color:#ff4d4f">${data.intervened.prediction}</span></div>`;
-            html += `<div class="stat-item"><span class="stat-label">正面概率</span><span class="stat-value">${(data.intervened.positive_prob * 100).toFixed(1)}%</span></div>`;
-            html += '</div>';
-
-            // 预测是否翻转
-            html += '<div class="result-section">';
-            html += '<div class="result-label">预测变化</div>';
-            if (data.prediction_flipped) {
-                html += '<div class="error-msg" style="margin:4px 0">预测已翻转！</div>';
-            } else {
-                html += '<div class="success-msg" style="margin:4px 0">预测未翻转</div>';
+// ============================================================
+// 预设例句
+// ============================================================
+function loadPresets() {
+    fetch('/api/presets')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            var html = '';
+            for (var i = 0; i < data.presets.length; i++) {
+                var p = data.presets[i];
+                var tagClass = p.label === 'positive' ? 'tag-pos' :
+                               p.label === 'negative' ? 'tag-neg' : 'tag-mix';
+                var tagText = p.label === 'positive' ? '正面' :
+                              p.label === 'negative' ? '负面' :
+                              p.label === '转折' ? '转折' : p.label;
+                var preview = p.text.length > 45 ? p.text.slice(0, 45) + '...' : p.text;
+                html += '<button class="preset-btn" onclick="loadPreset(' + i + ')" title="' +
+                    p.text.replace(/"/g, '&quot;') + '">' +
+                    '<span class="tag ' + tagClass + '">' + tagText + '</span>' + preview + '</button>';
             }
-            html += '</div>';
+            document.getElementById('presetList').innerHTML = html;
+        })
+        .catch(function() {
+            document.getElementById('presetList').innerHTML =
+                '<span style="color:#d63031;font-size:11px;">请确认Flask服务已启动</span>';
+        });
+}
 
-            panel.innerHTML = html;
-        }
+function loadPreset(idx) {
+    fetch('/api/presets')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            document.getElementById('inputText').value = data.presets[idx].text;
+            // 加载预设后自动分析
+            runAnalysis();
+        });
+}
 
-        // ==================== 辅助UI函数 ====================
+// ============================================================
+// 对比记录（与三大功能独立）
+// ============================================================
+function addComparison() {
+    if (!currentAnalysis) { showStatus('请先执行分析', 'error'); return; }
+    var label = currentAnalysis.final_label === 'positive' ? '正面' : '负面';
+    compareStore.push({
+        label: label,
+        text: document.getElementById('inputText').value.trim().slice(0, 40),
+        tokens: currentAnalysis.tokens.slice(),
+        probs: currentAnalysis.step_probs.slice(),
+        final_prob: currentAnalysis.final_prob
+    });
+    updateCompareList();
+    showStatus('已添加到对比区 ✓', 'success');
+}
 
-        function showChartLoading(show) {
-            document.getElementById('chart-loading').style.display = show ? 'flex' : 'none';
-            if (show) {
-                document.getElementById('chart-empty').style.display = 'none';
-            }
-        }
+function updateCompareList() {
+    document.getElementById('compareCount').textContent = compareStore.length;
+    var html = '';
+    for (var i = 0; i < compareStore.length; i++) {
+        var c = compareStore[i];
+        html += '<div style="padding:3px 0;border-bottom:1px solid #f0f0f0;cursor:pointer;" ' +
+            'onclick="showComparison(' + i + ')" title="点击查看轨迹">' +
+            '<span class="tag ' + (c.label === '正面' ? 'tag-pos' : 'tag-neg') + '">' + c.label + '</span>' +
+            c.text + ' (P=' + c.final_prob.toFixed(2) + ')</div>';
+    }
+    document.getElementById('compareList').innerHTML = html || '点击"添加到对比区"保存当前分析';
+}
 
-        function showStatus(msg, type) {
-            const area = document.getElementById('status-area');
-            const cls = type === 'error' ? 'error-msg' : 'success-msg';
-            area.innerHTML = `<div class="${cls}">${msg}</div>`;
-        }
+function showComparison(idx) {
+    var c = compareStore[idx];
+    if (!chartCompare) return;
+    var box2 = document.getElementById('chartBox2');
+    if (box2.classList.contains('collapsed')) toggleChart('chartBox2');
 
-        function hideStatus() {
-            document.getElementById('status-area').innerHTML = '';
-        }
-    </script>
+    var series = [];
+    // 当前分析
+    if (currentAnalysis) {
+        series.push({
+            name: '当前分析',
+            tokens: currentAnalysis.tokens,
+            probs: currentAnalysis.step_probs,
+            color: '#0984e3'
+        });
+    }
+    // 历史记录
+    series.push({
+        name: '记录#' + (idx + 1) + ' ' + c.label,
+        tokens: c.tokens,
+        probs: c.probs,
+        color: '#e17055'
+    });
+
+    drawCompareChart(series);
+}
+
+function clearComparisons() {
+    compareStore = [];
+    updateCompareList();
+    showStatus('记录已清空', 'success');
+}
+
+// ============================================================
+// 通用工具
+// ============================================================
+function showStatus(msg, type) {
+    var el = document.getElementById('statusMsg');
+    el.textContent = msg;
+    el.className = 'status-msg ' + (type || '');
+    if (type === 'success') {
+        setTimeout(function() { el.className = 'status-msg'; }, 3000);
+    }
+}
+
+function setLoading(show, which) {
+    which = which || 'loading1';
+    var overlay = document.getElementById(which);
+    if (overlay) overlay.classList.toggle('hide', !show);
+
+    // 分析按钮在分析加载中禁用
+    if (which === 'loading1') {
+        document.getElementById('btnAnalyze').disabled = show;
+    }
+}
+
+// ============================================================
+// 启动
+// ============================================================
+window.addEventListener('DOMContentLoaded', function() {
+    initAllCharts();
+    loadPresets();
+});
+
+// Ctrl+Enter 分析
+document.addEventListener('keydown', function(e) {
+    if (e.ctrlKey && e.key === 'Enter') {
+        e.preventDefault();
+        runAnalysis();
+    }
+});
+
+// Resize（防抖：150ms 内多次触发只执行最后一次）
+window.addEventListener('resize', function() {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function() {
+        try { if (chartMain) chartMain.resize(); } catch(e) {}
+        try { if (chartCompare) chartCompare.resize(); } catch(e) {}
+        try { if (chartScan) chartScan.resize(); } catch(e) {}
+    }, 150);
+});
+</script>
 </body>
 </html>

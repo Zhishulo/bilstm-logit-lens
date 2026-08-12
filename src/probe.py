@@ -1,186 +1,211 @@
 """
-Logit Lens探针模块（可解释性核心）
-实现：提取每个时间步隐藏状态 → 复用分类头映射为分类置信度 → 决策定型点检测
+probe.py —— Logit Lens 探针模块（可解释性核心）
+================================================
+原理：LSTM 版 Logit Lens —— 每时间步隐藏状态直接复用分类头，映射为分类置信度。
+
+核心思路：
+1. 模型前向传播得到所有时间步的隐藏状态 h_1, h_2, ..., h_T
+2. 对于每个 h_t，复用分类头（全局最大池化 → 全连接层）得到该步的预测 logits
+3. 将 logits 经 sigmoid 映射为正面概率，形成时序推理轨迹
+4. 检测"决策定型点"——模型何时做出稳定判断
+
+所有数值来自真实前向传播，不硬编码任何预设值。
+
+答辩要点：
+- Logit Lens 最早由 nostalgebraist (2021) 在 Transformer 中提出，用于"阅读"残差流；
+  本项目将其思想迁移至 LSTM，通过分类头直接读取各时间步隐状态，观察模型推理过程。
+- 意义：将"黑箱"分类过程展开为时序可解释序列，直观展示模型何时"下决心"。
 """
 
 import torch
 import torch.nn.functional as F
 import numpy as np
-from src.utils import clean_text, tokenize, detect_decision_point, tensor_to_list
 
 
-def extract_hidden_states(model, indices_tensor, device='cpu'):
+def extract_step_logits(model, hidden_states):
     """
-    前向传播并提取所有时间步的隐藏状态
-    参数：
-        model: BiLSTM模型
-        indices_tensor: 输入索引张量 [1, seq_len]
-        device: 计算设备
-    返回：
-        hidden_states: [seq_len, hidden_dim*2] 每个时间步的隐藏状态
-        final_logits: [1, num_classes] 最终分类logits
-    """
-    model.eval()
-    with torch.no_grad():
-        indices_tensor = indices_tensor.to(device)
-        final_logits, all_hidden = model(indices_tensor)  # all_hidden: [1, seq_len, H*2]
+    对每个时间步隐状态，复用分类头计算 logits。
 
-    # 去掉batch维度
-    hidden_states = all_hidden.squeeze(0)       # [seq_len, H*2]
-    return hidden_states, final_logits
+    复用路径（与 model.py 前向传播保持一致的子结构）：
+        h_t → max_pool(作为单步"全序列") → fc1 → relu → fc2 → logit
 
+    由于单时间步没有序列维度，池化操作退化为恒等映射；
+    实际上 h_t 本身即为该时间步的特征表达，直接送入全连接层。
 
-def apply_classifier_head(model, hidden_states):
-    """
-    将模型分类头应用于单个时间步的隐藏状态（Logit Lens核心操作）
-    模拟：pooling → fc1 → relu → fc2，但跳过池化直接对每个时间步应用fc层
-    参数：
-        model: BiLSTM模型
-        hidden_states: [seq_len, hidden_dim*2] 或 [batch, seq_len, hidden_dim*2]
-    返回：
-        timestep_logits: [seq_len, num_classes] 每个时间步的分类logits
+    参数:
+        model: BiLSTMSentiment 模型实例
+        hidden_states: (batch_size, seq_len, lstm_output_dim) 来自 model.forward 输出
+
+    返回:
+        step_logits: (batch_size, seq_len) 每时间步的 logits
+        step_probs: (batch_size, seq_len) 每时间步的正面概率 (sigmoid)
     """
     model.eval()
+    B, T, D = hidden_states.shape
+
     with torch.no_grad():
-        # 确保是3D: [batch=1, seq_len, H*2]
-        if hidden_states.dim() == 2:
-            hidden_states = hidden_states.unsqueeze(0)  # [1, seq_len, H*2]
+        # 将 (B, T, D) reshape 为 (B*T, D) 批量处理
+        flat_hidden = hidden_states.reshape(B * T, D)         # (B*T, D)
 
-        # 对每个时间步独立应用分类头（跳过池化）
-        # shape: [1, seq_len, H*2] → 逐个时间步处理
-        seq_len = hidden_states.size(1)
-        timestep_logits_list = []
+        # 复用分类头
+        fc1_out = F.relu(model.fc1(flat_hidden))              # (B*T, 64)
+        fc1_out = model.fc_dropout(fc1_out)                   # (B*T, 64)
+        flat_logits = model.fc2(fc1_out).squeeze(-1)          # (B*T,)
 
-        for t in range(seq_len):
-            h_t = hidden_states[:, t, :]          # [1, H*2]
-            out = model.fc1(h_t)                   # [1, H]
-            out = model.relu(out)
-            out = model.dropout(out)
-            logits_t = model.fc2(out)               # [1, num_classes]
-            timestep_logits_list.append(logits_t)
+        # 还原为时序形状
+        step_logits = flat_logits.reshape(B, T)               # (B, T)
+        step_probs = torch.sigmoid(step_logits)               # (B, T) 正面概率
 
-        # 堆叠所有时间步的logits
-        timestep_logits = torch.cat(timestep_logits_list, dim=0)  # [seq_len, num_classes]
-
-    return timestep_logits
+    return step_logits, step_probs
 
 
-def logit_lens_probe(model, text, word2idx, max_len=500, device='cpu',
-                      decision_threshold=0.8, consecutive_steps=3):
+# 最大分析序列长度（安全上限，防止超长文本导致 OOM）
+MAX_ANALYSIS_LEN = 512
+
+
+def full_logit_lens_analysis(model, x, word2idx):
     """
-    Logit Lens完整探针流程：
-    1. 文本预处理 → 索引转换
-    2. 前向传播提取隐藏状态
-    3. 每个时间步应用分类头得到置信度
-    4. 检测决策定型点
-    参数：
-        model: BiLSTM模型
-        text: 原始文本字符串
-        word2idx: 词汇表
-        max_len: 最大序列长度
-        device: 计算设备
-        decision_threshold: 决策定型点阈值
-        consecutive_steps: 连续稳定步数
-    返回：
-        result: 包含完整分析结果的字典
-    """
-    # Step 1: 文本预处理
-    cleaned = clean_text(text)
-    tokens = tokenize(cleaned)
-    # 截断
-    tokens = tokens[:max_len]
-    actual_len = len(tokens)
+    完整 Logit Lens 分析流程：
+    前向传播 → 提取隐状态 → 时序探针 → 决策定型点检测。
 
-    # 转换为索引
-    unk_idx = word2idx.get('<unk>', 1)
-    pad_idx = word2idx.get('<pad>', 0)
-    indices = [word2idx.get(t, unk_idx) for t in tokens]
-    # 填充到max_len
-    pad_len = max_len - len(indices)
-    if pad_len > 0:
-        indices = indices + [pad_idx] * pad_len
+    参数:
+        model: BiLSTMSentiment
+        x: (1, seq_len) 单样本索引张量
+        word2idx: 词汇表（用于还原文本）
 
-    indices_tensor = torch.tensor([indices], dtype=torch.long)
-
-    # Step 2: 前向传播提取隐藏状态
-    hidden_states, final_logits = extract_hidden_states(model, indices_tensor, device)
-    # hidden_states: [max_len, H*2]
-
-    # Step 3: 每个时间步应用分类头
-    with torch.no_grad():
-        timestep_logits = apply_classifier_head(model, hidden_states)
-        # timestep_logits: [max_len, num_classes]
-        timestep_probs = F.softmax(timestep_logits, dim=-1)  # [max_len, num_classes]
-
-    # 只取实际长度内的结果
-    pos_probs = tensor_to_list(timestep_probs[:actual_len, 1])   # 正面概率
-    neg_probs = tensor_to_list(timestep_probs[:actual_len, 0])   # 负面概率
-
-    # 最终预测
-    final_probs = F.softmax(final_logits, dim=-1)
-    final_pred = int(torch.argmax(final_probs, dim=-1).item())
-    final_pos_prob = float(final_probs[0, 1].item())
-    final_neg_prob = float(final_probs[0, 0].item())
-
-    # Step 4: 决策定型点检测
-    decision_step, decision_type = detect_decision_point(
-        pos_probs, decision_threshold, consecutive_steps
-    )
-
-    # 构建返回结果
-    result = {
-        'tokens': tokens,
-        'actual_length': actual_len,
-        'timestep_probs': {
-            'positive': [round(p, 4) for p in pos_probs],
-            'negative': [round(p, 4) for p in neg_probs],
-        },
-        'final_prediction': {
-            'class': 'positive' if final_pred == 1 else 'negative',
-            'class_id': final_pred,
-            'positive_prob': round(final_pos_prob, 4),
-            'negative_prob': round(final_neg_prob, 4),
-        },
-        'decision_point': {
-            'step': decision_step,
-            'type': decision_type,
-            'confidence': round(pos_probs[decision_step], 4) if decision_step >= 0 else None,
-        },
-        'statistics': {
-            'max_prob': round(max(pos_probs), 4),
-            'min_prob': round(min(pos_probs), 4),
-            'final_prob': round(pos_probs[-1], 4) if pos_probs else 0,
-            'prob_range': round(max(pos_probs) - min(pos_probs), 4),
+    返回:
+        dict: {
+            "tokens":           [...],      # 词元列表（跳过pad）
+            "step_probs":       [...],      # 每步正面概率（跳过pad）
+            "decision_point":   int or None,# 决策定型点索引（0-based)
+            "final_logits":     float,      # 模型最终分类 logits
+            "final_pred":       int,        # 0/1 预测标签
+            "final_prob":       float,      # 最终正面概率
+            "final_label":      str,        # "positive"|"negative"
+            "oov_count":        int,        # 未登录词数量
+            "total_tokens":     int,        # 有效词元总数
         }
-    }
-
-    return result
-
-
-def format_probe_for_line_chart(result):
     """
-    为前端折线图格式化探针结果（精简版）
-    参数：
-        result: logit_lens_probe返回的完整结果
-    返回：
-        前端可直接渲染的数据格式
-    """
-    tokens = result['tokens']
-    pos_probs = result['timestep_probs']['positive']
+    model.eval()
+    device = next(model.parameters()).device
+    if x.dim() == 1:
+        x = x.unsqueeze(0)
+    x = x.to(device)
 
-    # 构建ECharts所需的数据点
-    data_points = []
-    for i, (token, prob) in enumerate(zip(tokens, pos_probs)):
-        data_points.append({
-            'step': i + 1,
-            'token': token,
-            'positive_prob': prob,
-        })
+    # ── 边界检查：序列长度安全截断 ──
+    if x.shape[1] > MAX_ANALYSIS_LEN:
+        x = x[:, :MAX_ANALYSIS_LEN]
+
+    with torch.no_grad():
+        logits, hidden_states = model(x)                     # (1,1), (1,T,D)
+        _, step_probs = extract_step_logits(model, hidden_states)
+
+    # 还原词元
+    idx2word = {v: k for k, v in word2idx.items()}
+    pad_idx = word2idx.get("<pad>", 0)
+    unk_idx = word2idx.get("<unk>", 1)
+    tokens_raw = x[0].cpu().tolist()
+
+    # 过滤 pad token + 统计 OOV
+    tokens = []
+    probs_filtered = []
+    oov_count = 0
+    for i, idx in enumerate(tokens_raw):
+        if idx != pad_idx:
+            token = idx2word.get(idx, "<unk>")
+            tokens.append(token)
+            probs_filtered.append(step_probs[0, i].item())
+            if idx == unk_idx:
+                oov_count += 1
+
+    # ── 边界检查：全 pad / 空序列兜底 ──
+    if len(tokens) == 0:
+        return {
+            "tokens": ["<empty>"],
+            "step_probs": [0.5],
+            "decision_point": None,
+            "final_logits": 0.0,
+            "final_pred": 0,
+            "final_prob": 0.5,
+            "final_label": "negative",
+            "oov_count": 0,
+            "total_tokens": 0,
+        }
+
+    # 检测决策定型点
+    decision_idx = detect_decision_point(probs_filtered)
+
+    final_logits_val = logits[0, 0].item()
+    final_prob = torch.sigmoid(logits[0, 0]).item()
+    final_pred = 1 if final_prob >= 0.5 else 0
 
     return {
-        'data_points': data_points,
-        'decision_step': result['decision_point']['step'],
-        'decision_type': result['decision_point']['type'],
-        'final_class': result['final_prediction']['class'],
-        'final_pos_prob': result['final_prediction']['positive_prob'],
+        "tokens": tokens,
+        "step_probs": probs_filtered,
+        "decision_point": decision_idx,
+        "final_logits": round(final_logits_val, 6),
+        "final_pred": final_pred,
+        "final_prob": round(final_prob, 4),
+        "final_label": "positive" if final_pred == 1 else "negative",
+        "oov_count": oov_count,
+        "total_tokens": len(tokens),
     }
+
+
+def detect_decision_point(probs, threshold=0.85, stable_steps=5):
+    """
+    决策定型点检测算法。
+
+    判定逻辑：
+    1. 置信度超过 threshold（默认 0.85）认为模型"偏向"某侧
+    2. 连续 stable_steps 步置信度均超过阈值且方向一致 → 决策定型
+    3. 取首次满足条件的时间步作为决策点
+
+    参数:
+        probs: list[float] 正面概率序列
+        threshold: 置信度阈值（>0.85 或 <0.15 视为高置信）
+        stable_steps: 需要连续稳定的步数
+
+    返回:
+        int 或 None: 决策定型点索引，未找到返回 None
+    """
+    if len(probs) < stable_steps:
+        return None
+
+    for i in range(len(probs) - stable_steps + 1):
+        window = probs[i:i + stable_steps]
+        # 全部偏向正面
+        if all(p > threshold for p in window):
+            return i
+        # 全部偏向负面
+        if all(p < (1 - threshold) for p in window):
+            return i
+    return None
+
+
+def format_probe_result(result: dict) -> dict:
+    """
+    格式化探针结果，适配前端接口。
+    保留精度并转为可 JSON 序列化格式。
+    """
+    return {
+        "tokens": result["tokens"],
+        "step_probs": result["step_probs"],
+        "decision_point": result["decision_point"],
+        "decision_word": (
+            result["tokens"][result["decision_point"]]
+            if result["decision_point"] is not None and result["decision_point"] < len(result["tokens"])
+            else None
+        ),
+        "final_logits": result["final_logits"],
+        "final_pred": result["final_pred"],
+        "final_prob": result["final_prob"],
+        "final_label": result["final_label"],
+        "oov_count": result.get("oov_count", 0),
+        "total_tokens": result.get("total_tokens", len(result["tokens"])),
+    }
+
+
+if __name__ == "__main__":
+    print("probe.py —— Logit Lens 探针模块已加载。")
+    print("使用方法: probe.full_logit_lens_analysis(model, x_tensor, word2idx)")

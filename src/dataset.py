@@ -1,292 +1,272 @@
 """
-数据加载与预处理模块
-负责：加载IMDB数据集、读取/构建词汇表、分层抽样划分数据集、封装DataLoader
+dataset.py —— 数据加载与预处理模块
+=====================================
+负责：
+1. 读取本地 IMDB 数据集文本与标签
+2. 加载/构建词汇表 word2idx
+3. 按 8:1:1 分层抽样拆分训练/验证/测试集
+4. 封装 PyTorch Dataset 与 DataLoader（自动 padding）
+5. 提供单句文本转索引工具函数
+
+答辩硬性要求：每个预处理步骤均标注"为什么做该预处理"的设计原因。
 """
 
 import os
 import json
+import re
 import torch
 from torch.utils.data import Dataset, DataLoader
 from sklearn.model_selection import train_test_split
-from collections import Counter
-
-from src.utils import clean_text, tokenize, ensure_dir
 
 
-# ==================== 配置常量 ====================
-
-# 数据集路径（相对于项目根目录）
-DATA_DIR = os.path.join('data', 'aclImdb')
-TRAIN_DIR = os.path.join(DATA_DIR, 'train')
-TEST_DIR = os.path.join(DATA_DIR, 'test')
-WORD2IDX_PATH = os.path.join('data', 'word2idx.json')
-
-# 词汇表与序列配置
-MAX_VOCAB_SIZE = 25000      # 最大词汇量
-MAX_SEQ_LEN = 500           # 最大序列长度
-SPECIAL_TOKENS = ['<pad>', '<unk>']
+# ──────────────────────────────────────────────
+# 0. 全局常量
+# ──────────────────────────────────────────────
+PAD_TOKEN = "<pad>"
+UNK_TOKEN = "<unk>"
+MAX_SEQ_LEN = 256       # 最大序列长度，与 word2idx.json 中的 max_len 保持一致
+VOCAB_SIZE = 25000      # 词表上限，平衡覆盖度与嵌入层参数量
 
 
-# ==================== 数据读取函数 ====================
-
-def read_imdb_split(data_dir):
+def clean_text(text: str) -> str:
     """
-    读取IMDB数据集的一个划分（train或test）
-    从pos/和neg/子目录中读取所有文本文件
-    参数：
-        data_dir: 数据目录路径（如 data/aclImdb/train）
-    返回：
-        texts: 文本列表
-        labels: 标签列表（1=正面, 0=负面）
+    文本清洗：将 HTML 标签、标点替换为空格，转小写，去除多余空白。
+    【设计原因】HTML 标签（如 <br />）不携带语义信息，标点在词袋/嵌入层面
+    贡献微弱且增加词表稀疏性；统一小写减少词汇冗余；多余空白干扰分词一致性。
     """
-    texts = []
-    labels = []
-
-    pos_dir = os.path.join(data_dir, 'pos')
-    neg_dir = os.path.join(data_dir, 'neg')
-
-    for dir_path, label in [(pos_dir, 1), (neg_dir, 0)]:
-        if not os.path.exists(dir_path):
-            print(f"[警告] 目录不存在: {dir_path}")
-            continue
-        for fname in os.listdir(dir_path):
-            if fname.endswith('.txt'):
-                fpath = os.path.join(dir_path, fname)
-                try:
-                    with open(fpath, 'r', encoding='utf-8') as f:
-                        text = f.read()
-                    texts.append(clean_text(text))
-                    labels.append(label)
-                except Exception as e:
-                    print(f"[警告] 读取文件失败 {fpath}: {e}")
-
-    print(f"[数据] 从 {data_dir} 读取 {len(texts)} 条样本 (正:{labels.count(1)}, 负:{labels.count(0)})")
-    return texts, labels
+    text = text.lower()
+    text = re.sub(r"<[^>]+>", " ", text)          # 去除 HTML 标签
+    text = re.sub(r"[^a-z\s]", " ", text)          # 只保留字母与空格（英文评论场景）
+    text = re.sub(r"\s+", " ", text).strip()       # 合并空白
+    return text
 
 
-def load_all_data():
+def tokenize(text: str) -> list:
     """
-    加载全部训练集和测试集数据
-    返回：
-        train_texts, train_labels, test_texts, test_labels
+    简单按空格分词。
+    【设计原因】英文评论以空格为天然分隔，简单 split 即可获得合理的 token 序列；
+    不需要 BPE/WordPiece 等子词切分，因 IMDB 词表规模可控且 BiLSTM 对 OOV 通过 <unk> 处理。
     """
-    if not os.path.exists(TRAIN_DIR):
-        raise FileNotFoundError(f"训练集目录不存在: {TRAIN_DIR}")
-    if not os.path.exists(TEST_DIR):
-        raise FileNotFoundError(f"测试集目录不存在: {TEST_DIR}")
-
-    train_texts, train_labels = read_imdb_split(TRAIN_DIR)
-    test_texts, test_labels = read_imdb_split(TEST_DIR)
-    return train_texts, train_labels, test_texts, test_labels
+    return text.split()
 
 
-# ==================== 词汇表管理 ====================
-
-def build_vocab(texts, max_size=MAX_VOCAB_SIZE):
+def build_word2idx(texts, vocab_size=VOCAB_SIZE) -> dict:
     """
-    基于训练集文本构建词汇表
-    参数：
-        texts: 文本列表
-        max_size: 最大词汇量
-    返回：
-        word2idx: {word: index} 字典
+    基于训练文本构建 word2idx 词汇表，按词频排序，截断至 vocab_size。
+    【设计原因】词表限制大小可控制嵌入层参数量（vocab_size × embed_dim）；
+    高频词覆盖率最高，低频词统一映射为 <unk> 避免过拟合噪声词。
     """
-    counter = Counter()
-    for text in texts:
-        tokens = tokenize(text)
-        counter.update(tokens)
-
-    # 按词频降序排列，取前max_size个词（预留特殊token位置）
-    most_common = counter.most_common(max_size - len(SPECIAL_TOKENS))
-    word2idx = {}
-    # 先添加特殊token
-    for i, token in enumerate(SPECIAL_TOKENS):
-        word2idx[token] = i
-    for word, _ in most_common:
-        word2idx[word] = len(word2idx)
-
-    print(f"[词汇表] 构建完成，共 {len(word2idx)} 个词")
+    freq = {}
+    for t in texts:
+        for w in tokenize(clean_text(t)):
+            freq[w] = freq.get(w, 0) + 1
+    # 按频率降序，保留前 vocab_size-2 个（预留 <pad>/<unk>）
+    sorted_words = sorted(freq.items(), key=lambda x: x[1], reverse=True)[:vocab_size - 2]
+    word2idx = {PAD_TOKEN: 0, UNK_TOKEN: 1}
+    for i, (w, _) in enumerate(sorted_words, 2):
+        word2idx[w] = i
     return word2idx
 
 
-def load_or_build_vocab(texts):
+# ──────────────────────────────────────────────
+# 1. 数据读取
+# ──────────────────────────────────────────────
+
+def load_imdb(data_dir="data/aclImdb"):
     """
-    优先加载已有词汇表，不存在则基于文本构建并保存
-    参数：
-        texts: 用于构建词汇表的文本列表
-    返回：
-        word2idx: 词汇表字典
+    从本地 aclImdb 目录读取训练/测试文本与标签。
+    目录结构（标准 IMDB）：train/pos, train/neg, test/pos, test/neg
+    【设计原因】本地读取避免下载延迟，保证离线可用；同时兼容标准 IMDB 目录结构。
     """
-    if os.path.exists(WORD2IDX_PATH):
-        print(f"[词汇表] 加载已有词汇表: {WORD2IDX_PATH}")
-        with open(WORD2IDX_PATH, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        # 兼容不同存储格式
-        if 'word2idx' in data:
-            return data['word2idx']
-        return data
+    data_dir = os.path.abspath(data_dir)
+    texts, labels = [], []
+
+    for split in ["train", "test"]:
+        for sentiment_str, sentiment_val in [("pos", 1), ("neg", 0)]:
+            folder = os.path.join(data_dir, split, sentiment_str)
+            if not os.path.isdir(folder):
+                print(f"[警告] 目录不存在: {folder}")
+                continue
+            for fname in os.listdir(folder):
+                if fname.endswith(".txt"):
+                    with open(os.path.join(folder, fname), "r", encoding="utf-8") as f:
+                        texts.append(f.read())
+                        labels.append(sentiment_val)
+
+    print(f"[数据加载] 共读取 {len(texts)} 条评论，正样本 {sum(labels)} 条，负样本 {len(labels)-sum(labels)} 条")
+    return texts, labels
+
+
+def load_or_build_word2idx(texts, word2idx_path="data/word2idx.json"):
+    """
+    优先加载已有 word2idx.json，不存在则基于传入文本构建并保存。
+    【设计原因】复用已有词表保证预处理一致性；不存在时自动构建避免流程中断。
+    """
+    word2idx_path = os.path.abspath(word2idx_path)
+    if os.path.exists(word2idx_path):
+        with open(word2idx_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        # 兼容两种格式：直接dict，或嵌套在 "word2idx" 键下的config格式
+        if isinstance(raw, dict) and "word2idx" in raw:
+            word2idx = raw["word2idx"]
+            print(f"[词表] 检测到嵌套格式（含vocab_size={raw.get('vocab_size')}, max_len={raw.get('max_len')}）")
+        else:
+            word2idx = raw
+        print(f"[词表] 已加载现有词表，大小 {len(word2idx)}")
     else:
-        print("[词汇表] 词汇表文件不存在，基于训练集重新构建...")
-        word2idx = build_vocab(texts)
-        ensure_dir(os.path.dirname(WORD2IDX_PATH))
-        with open(WORD2IDX_PATH, 'w', encoding='utf-8') as f:
-            json.dump({'word2idx': word2idx}, f, ensure_ascii=False, indent=2)
-        print(f"[词汇表] 已保存至: {WORD2IDX_PATH}")
-        return word2idx
+        word2idx = build_word2idx(texts)
+        os.makedirs(os.path.dirname(word2idx_path), exist_ok=True)
+        with open(word2idx_path, "w", encoding="utf-8") as f:
+            json.dump(word2idx, f, ensure_ascii=False)
+        print(f"[词表] 新建词表并保存至 {word2idx_path}，大小 {len(word2idx)}")
+    return word2idx
 
 
-# ==================== 文本→索引转换 ====================
+# ──────────────────────────────────────────────
+# 2. 文本转索引
+# ──────────────────────────────────────────────
 
-def text_to_indices(text, word2idx):
+def text_to_indices(text: str, word2idx: dict, max_len=MAX_SEQ_LEN) -> list:
     """
-    将单条文本转换为索引序列，自动截断/填充至MAX_SEQ_LEN
-    参数：
-        text: 清洗后的文本
-        word2idx: 词汇表
-    返回：
-        indices: 索引列表（长度=MAX_SEQ_LEN）
+    将单句文本转换为索引序列，末尾截断/补齐至 max_len。
+    【设计原因--截断】BiLSTM 的计算/显存开销与序列长度成线性关系；
+    截断至 max_len 保证 batch 内形状一致且训练可承受。
+    【设计原因--补齐】DataLoader 要求 batch 内等长，pad 填充保证矩阵运算。
     """
-    tokens = tokenize(text)
-    unk_idx = word2idx.get('<unk>', 1)
-    pad_idx = word2idx.get('<pad>', 0)
-    indices = [word2idx.get(t, unk_idx) for t in tokens]
-
-    if len(indices) > MAX_SEQ_LEN:
-        indices = indices[:MAX_SEQ_LEN]
+    tokens = tokenize(clean_text(text))
+    indices = [word2idx.get(t, word2idx[UNK_TOKEN]) for t in tokens]
+    # 截断
+    if len(indices) > max_len:
+        indices = indices[:max_len]
+    # 补齐
     else:
-        indices = indices + [pad_idx] * (MAX_SEQ_LEN - len(indices))
+        indices += [word2idx[PAD_TOKEN]] * (max_len - len(indices))
     return indices
 
 
-# ==================== PyTorch Dataset ====================
+def indices_to_text(indices: list, idx2word: dict) -> str:
+    """索引序列还原为文本（调试用），跳过 pad。"""
+    return " ".join(idx2word.get(i, UNK_TOKEN) for i in indices if i != 0)
+
+
+# ──────────────────────────────────────────────
+# 3. PyTorch Dataset
+# ──────────────────────────────────────────────
 
 class IMDBDataset(Dataset):
-    """
-    IMDB影评自定义Dataset
-    自动将文本转换为索引序列，返回 (indices, label, length) 三元组
-    """
+    """IMDB 情感分类 Dataset，返回 (indices, label) 对。"""
 
-    def __init__(self, texts, labels, word2idx):
-        """
-        参数：
-            texts: 文本列表（已清洗）
-            labels: 标签列表
-            word2idx: 词汇表字典
-        """
+    def __init__(self, texts, labels, word2idx, max_len=MAX_SEQ_LEN):
+        self.word2idx = word2idx
+        self.max_len = max_len
         self.texts = texts
         self.labels = labels
-        self.word2idx = word2idx
-        self.unk_idx = word2idx.get('<unk>', 1)
-        self.pad_idx = word2idx.get('<pad>', 0)
 
     def __len__(self):
         return len(self.texts)
 
     def __getitem__(self, idx):
-        text = self.texts[idx]
-        label = self.labels[idx]
-        tokens = tokenize(text)
-        # 转换为索引
-        indices = [self.word2idx.get(t, self.unk_idx) for t in tokens]
-        length = min(len(indices), MAX_SEQ_LEN)
-
-        # 截断或填充
-        if len(indices) > MAX_SEQ_LEN:
-            indices = indices[:MAX_SEQ_LEN]
-        else:
-            indices = indices + [self.pad_idx] * (MAX_SEQ_LEN - len(indices))
-
-        return (
-            torch.tensor(indices, dtype=torch.long),
-            torch.tensor(label, dtype=torch.long),
-            torch.tensor(length, dtype=torch.long)
-        )
+        indices = text_to_indices(self.texts[idx], self.word2idx, self.max_len)
+        return torch.tensor(indices, dtype=torch.long), torch.tensor(self.labels[idx], dtype=torch.float32)
 
 
-def collate_fn(batch):
+# ──────────────────────────────────────────────
+# 4. 分层拆分与 DataLoader
+# ──────────────────────────────────────────────
+
+def split_dataset(texts, labels, train_ratio=0.8, val_ratio=0.1, test_ratio=0.1, random_state=42):
     """
-    自定义collate函数，处理变长序列的批处理
-    返回：indices, labels, lengths
+    分层抽样拆分训练/验证/测试集。
+    - 先按 8:2 拆 train_temp / test
+    - 再按 1:1 拆 val / test (相对全部 0.1:0.1)
+    【设计原因】分层抽样保证正负样本比例在各子集中一致（~50:50），
+    避免验证/测试集标签偏移导致评估失真。
     """
-    indices, labels, lengths = zip(*batch)
-    indices = torch.stack(indices)      # [batch_size, max_seq_len]
-    labels = torch.stack(labels)        # [batch_size]
-    lengths = torch.stack(lengths)      # [batch_size]
-    return indices, labels, lengths
+    # 第一步：train_temp (80%) + test_pool (20%)
+    train_texts, pool_texts, train_labels, pool_labels = train_test_split(
+        texts, labels, test_size=(val_ratio + test_ratio), random_state=random_state, stratify=labels
+    )
+    # 第二步：val (50% of pool) + test (50% of pool) ，即各 10%
+    val_texts, test_texts, val_labels, test_labels = train_test_split(
+        pool_texts, pool_labels, test_size=0.5, random_state=random_state, stratify=pool_labels
+    )
+    print(f"[拆分] 训练集 {len(train_texts)} | 验证集 {len(val_texts)} | 测试集 {len(test_texts)}")
+    return (train_texts, train_labels), (val_texts, val_labels), (test_texts, test_labels)
 
 
-# ==================== 数据划分与DataLoader创建 ====================
-
-def split_dataset(train_texts, train_labels, val_ratio=0.1, test_ratio=0.1, random_seed=42):
+def create_dataloaders(train_data, val_data, test_data, word2idx, batch_size=64, max_len=MAX_SEQ_LEN):
     """
-    按8:1:1比例分层抽样划分训练/验证/测试集
-    参数：
-        train_texts: 全部训练文本
-        train_labels: 全部训练标签
-        val_ratio: 验证集比例
-        test_ratio: 测试集比例
-        random_seed: 随机种子
-    返回：
-        (train_texts, train_labels), (val_texts, val_labels), (test_texts, test_labels)
+    创建三个 DataLoader，自动处理 padding。
+    【设计原因】batch_size=64 在显存与梯度稳定性间折中；
+    shuffle 仅训练集开启——验证/测试集保持顺序以复现评估结果。
     """
-    # 第一步：分出test
-    X_temp, X_test, y_temp, y_test = train_test_split(
-        train_texts, train_labels,
-        test_size=test_ratio,
-        random_state=random_seed,
-        stratify=train_labels
-    )
-    # 第二步：从剩余中分出val
-    val_ratio_adjusted = val_ratio / (1 - test_ratio)
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_temp, y_temp,
-        test_size=val_ratio_adjusted,
-        random_state=random_seed,
-        stratify=y_temp
-    )
+    train_ds = IMDBDataset(train_data[0], train_data[1], word2idx, max_len)
+    val_ds   = IMDBDataset(val_data[0],   val_data[1],   word2idx, max_len)
+    test_ds  = IMDBDataset(test_data[0],  test_data[1],  word2idx, max_len)
 
-    print(f"[划分] 训练集: {len(X_train)} | 验证集: {len(X_val)} | 测试集: {len(X_test)}")
-    return (X_train, y_train), (X_val, y_val), (X_test, y_test)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
+    val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False)
+    test_loader  = DataLoader(test_ds,  batch_size=batch_size, shuffle=False)
+
+    print(f"[DataLoader] 训练批次 {len(train_loader)} | 验证批次 {len(val_loader)} | 测试批次 {len(test_loader)}")
+    return train_loader, val_loader, test_loader
 
 
-def create_dataloaders(word2idx, batch_size=64):
+# ──────────────────────────────────────────────
+# 5. 预训练嵌入加载（选中逻辑，在 model.py 中使用）
+# ──────────────────────────────────────────────
+
+def load_glove_embeddings(glove_path: str, word2idx: dict, embed_dim: int):
     """
-    一站式函数：加载数据 → 构建词汇表 → 划分 → 创建DataLoader
-    参数：
-        word2idx: 词汇表（已加载或构建）
-        batch_size: 批大小
-    返回：
-        train_loader, val_loader, test_loader, word2idx
+    加载 GloVe 预训练词向量矩阵。
+    返回形状为 (vocab_size, embed_dim) 的权重张量。
+    文件不存在则返回 None，由模型层随机初始化。
+    【设计原因】预训练嵌入提供先验语义知识，加速收敛尤其在数据量不足时；
+    文件缺失时随机初始化保证流程不中断。
     """
-    # 加载全部训练数据
-    train_texts, train_labels = read_imdb_split(TRAIN_DIR)
-    # 加载原始测试集数据（用于最终评估）
-    orig_test_texts, orig_test_labels = read_imdb_split(TEST_DIR)
+    if not os.path.exists(glove_path):
+        print(f"[嵌入] GloVe 文件 {glove_path} 不存在，将随机初始化嵌入层")
+        return None
+    vocab_size = len(word2idx)
+    embed_matrix = torch.randn(vocab_size, embed_dim) * 0.01  # 默认随机
+    found = 0
+    with open(glove_path, "r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) != embed_dim + 1:
+                continue
+            word, vec = parts[0], parts[1:]
+            if word in word2idx:
+                embed_matrix[word2idx[word]] = torch.tensor([float(v) for v in vec])
+                found += 1
+    print(f"[嵌入] 加载 GloVe，匹配 {found}/{vocab_size} 词")
+    return embed_matrix
 
-    # 从训练集中划分训练/验证/测试（8:1:1）
-    (X_train, y_train), (X_val, y_val), (X_test, y_test) = split_dataset(
-        train_texts, train_labels
-    )
 
-    # 创建Dataset
-    train_dataset = IMDBDataset(X_train, y_train, word2idx)
-    val_dataset = IMDBDataset(X_val, y_val, word2idx)
-    test_dataset = IMDBDataset(X_test, y_test, word2idx)
+# ──────────────────────────────────────────────
+# 6. 主流程入口（供 run_experiments.py 调用）
+# ──────────────────────────────────────────────
 
-    # 创建DataLoader
-    train_loader = DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True,
-        collate_fn=collate_fn, num_workers=0, pin_memory=False
+def prepare_data(data_dir="data/aclImdb", word2idx_path="data/word2idx.json",
+                 batch_size=64, max_len=MAX_SEQ_LEN):
+    """
+    一站式数据准备：读取 → 构建词表 → 拆分 → DataLoader。
+    返回 (train_loader, val_loader, test_loader, word2idx)
+    """
+    texts, labels = load_imdb(data_dir)
+    word2idx = load_or_build_word2idx(texts, word2idx_path)
+    (train_t, train_l), (val_t, val_l), (test_t, test_l) = split_dataset(texts, labels)
+    train_loader, val_loader, test_loader = create_dataloaders(
+        (train_t, train_l), (val_t, val_l), (test_t, test_l),
+        word2idx, batch_size, max_len
     )
-    val_loader = DataLoader(
-        val_dataset, batch_size=batch_size, shuffle=False,
-        collate_fn=collate_fn, num_workers=0, pin_memory=False
-    )
-    test_loader = DataLoader(
-        test_dataset, batch_size=batch_size, shuffle=False,
-        collate_fn=collate_fn, num_workers=0, pin_memory=False
-    )
+    return train_loader, val_loader, test_loader, word2idx
 
-    # 保留原始测试集文本（用于可视化样例提取）
-    return train_loader, val_loader, test_loader, word2idx, \
-           (orig_test_texts, orig_test_labels), (X_test, y_test)
+
+if __name__ == "__main__":
+    # 简单自测
+    train_loader, val_loader, test_loader, w2i = prepare_data()
+    print(f"词表大小: {len(w2i)}")
+    for x, y in train_loader:
+        print(f"Batch: {x.shape}, labels: {y.shape}")
+        break
